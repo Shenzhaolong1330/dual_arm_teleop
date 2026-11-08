@@ -1,8 +1,8 @@
 # 统一选择机器人：只修改这里，下面 record / replay 通过 *robot_type 引用。
 # Supported: dobot_dual_arm, franka_dual_arm, nero_dual_arm, arx_dual_arm, flexiv_dual_arm, franka.
 # 工作站默认本体可由 station.local.yaml 覆盖，也可使用 --robot-type。
-# robot_type: &robot_type "nero_dual_arm"
-robot_type: &robot_type "flexiv_dual_arm"
+robot_type: &robot_type "nero_dual_arm"
+# robot_type: &robot_type "flexiv_dual_arm"
 # robot_type: &robot_type "franka_dual_arm"
 
 record:
