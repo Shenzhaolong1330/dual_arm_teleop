@@ -105,6 +105,7 @@ class FlexivDualArmConfig(RobotConfig):
     cameras: dict[str, CameraConfig] = field(default_factory=dict)
     camera_read_timeout_ms: int = 1000
     camera_warmup_attempts: int = 10
+    camera_frame_timeout_sec: float = 0.5
 
     # Compatibility fields accepted from the generic record config parser.
     robot_ip: str = "localhost"

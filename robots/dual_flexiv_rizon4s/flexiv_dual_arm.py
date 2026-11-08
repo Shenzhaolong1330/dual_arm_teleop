@@ -14,6 +14,8 @@ from lerobot.cameras import make_cameras_from_configs
 from lerobot.robots.robot import Robot
 from lerobot.utils.errors import DeviceAlreadyConnectedError, DeviceNotConnectedError
 
+from robots.camera_health import CameraFrameBuffer
+
 from robots.dual_arm_schema import (
     AXES,
     action_features as x_embodiment_action_features,
@@ -163,8 +165,7 @@ class FlexivDualArm(Robot):
         self._right_gripper_params: dict[str, float] | None = None
         self._camera_stop_event = threading.Event()
         self._camera_threads: dict[str, threading.Thread] = {}
-        self._frame_lock = threading.Lock()
-        self._latest_frames: dict[str, Any] = {}
+        self._camera_frames = CameraFrameBuffer(config.camera_frame_timeout_sec)
         self._action_debug_count = 0
         self._timing_debug_counts: dict[str, int] = {}
 
@@ -1504,7 +1505,8 @@ class FlexivDualArm(Robot):
     def _connect_cameras(self) -> None:
         if not self.cameras:
             return
-        self._camera_stop_event.clear()
+        self._camera_stop_event = threading.Event()
+        self._camera_frames = CameraFrameBuffer(self.config.camera_frame_timeout_sec)
         warmed_cameras: list[tuple[str, Any]] = []
         for cam_name, cam in self.cameras.items():
             # LeRobot's default RealSense connect() warmup reads with a fixed
@@ -1522,8 +1524,8 @@ class FlexivDualArm(Robot):
                 name=f"flexiv_cam_{cam_name}",
                 daemon=True,
             )
-            thread.start()
             self._camera_threads[cam_name] = thread
+            thread.start()
             logger.info("[CAM] %s connected", cam_name)
 
     def _warmup_camera(self, cam_name: str, cam: Any) -> None:
@@ -1533,8 +1535,8 @@ class FlexivDualArm(Robot):
         for attempt in range(1, attempts + 1):
             try:
                 frame = cam.read(timeout_ms=timeout_ms)
-                with self._frame_lock:
-                    self._latest_frames[cam_name] = frame
+                self._camera_frames.publish(cam_name, frame)
+                self._camera_frames.check([cam_name])
                 if attempt > 1:
                     logger.info("[CAM] %s warmed up after %d attempts", cam_name, attempt)
                 return
@@ -1549,37 +1551,45 @@ class FlexivDualArm(Robot):
 
     def _stop_cameras(self) -> None:
         self._camera_stop_event.set()
+        self._camera_frames.close()
         for cam_name, thread in self._camera_threads.items():
             thread.join(timeout=2.0)
             if thread.is_alive():
                 logger.warning("[CAM] %s thread did not stop cleanly", cam_name)
         self._camera_threads.clear()
-        self._latest_frames.clear()
         for cam in self.cameras.values():
             cam.disconnect()
 
     def _camera_read_loop(self, cam_name: str, cam: Any) -> None:
         timeout_ms = max(int(self.config.camera_read_timeout_ms), 200)
-        while not self._camera_stop_event.is_set():
+        stop_event, frames = self._camera_stop_event, self._camera_frames
+        while not stop_event.is_set():
             try:
                 frame = cam.read(timeout_ms=timeout_ms)
-                with self._frame_lock:
-                    self._latest_frames[cam_name] = frame
+                if stop_event.is_set():
+                    break
+                frames.publish(cam_name, frame)
+                frames.check([cam_name])
             except Exception as exc:  # noqa: BLE001
-                logger.warning("[CAM] %s read failed: %s", cam_name, exc)
-                self._camera_stop_event.wait(timeout=0.1)
+                if not stop_event.is_set():
+                    frames.fail(cam_name, exc)
+                    logger.error("[CAM] %s read failed; recording must stop: %s", cam_name, exc)
+                break
+            stop_event.wait(timeout=0.001)
 
     def _add_camera_observations(self, obs: dict[str, Any]) -> None:
         if not self.cameras:
             return
-        with self._frame_lock:
-            for cam_name in self.cameras:
-                if cam_name in self._latest_frames:
-                    obs[cam_name] = self._latest_frames[cam_name]
-                else:
-                    obs[cam_name] = self.cameras[cam_name].read(
-                        timeout_ms=max(int(self.config.camera_read_timeout_ms), 200)
-                    )
+        if self._camera_threads:
+            obs.update(self._camera_frames.take(self.cameras))
+        else:
+            obs.update(self._camera_frames.capture(
+                self.cameras, timeout_ms=max(int(self.config.camera_read_timeout_ms), 200)
+            ))
+
+    def check_camera_health(self) -> None:
+        if self.cameras:
+            self._camera_frames.check(self.cameras)
 
     @property
     def _motors_ft(self) -> dict[str, type]:

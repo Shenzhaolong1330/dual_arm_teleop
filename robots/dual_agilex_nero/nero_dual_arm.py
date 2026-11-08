@@ -13,6 +13,8 @@ from lerobot.cameras import make_cameras_from_configs
 from lerobot.utils.errors import DeviceNotConnectedError, DeviceAlreadyConnectedError
 from lerobot.robots.robot import Robot
 
+from robots.camera_health import CameraFrameBuffer
+
 from robots.dual_arm_schema import (
     AXES,
     action_features as x_embodiment_action_features,
@@ -46,6 +48,7 @@ class NeroDualArm(Robot):
         self.cameras = make_cameras_from_configs(config.cameras)
 
         self.config = config
+        self._camera_frames = CameraFrameBuffer(config.camera_frame_timeout_sec)
         if config.cartesian_protocol not in {"v2", "legacy_rpy"}:
             raise ValueError("cartesian_protocol must be v2 or legacy_rpy")
         for side in ("left", "right"):
@@ -119,6 +122,7 @@ class NeroDualArm(Robot):
         
         # TODO: Connect cameras
         logger.info("\n===== [CAM] Initializing Cameras =====")
+        self._camera_frames = CameraFrameBuffer(self.config.camera_frame_timeout_sec)
         for cam_name, cam in self.cameras.items():
             cam.connect()
             logger.info(f"[CAM] {cam_name} connected successfully.")
@@ -509,22 +513,19 @@ class NeroDualArm(Robot):
                     raise RuntimeError(f"{side} gripper feedback unavailable") from exc
                 obs_dict[f"{side}_gripper_width"] = float(width)
 
-        # TODO: Camera images
-        # t_cam_total_start = time.perf_counter()
-        for cam_key, cam in self.cameras.items():
-            # t_cam_start = time.perf_counter()
-            obs_dict[cam_key] = cam.read()
-            # t_cam_end = time.perf_counter()
-            # logger.info(f"[TIMING] {cam_key} read: {(t_cam_end-t_cam_start)*1000:.2f}ms")
-        # t_cam_total_end = time.perf_counter()
-        # logger.info(f"[TIMING] camera total: {(t_cam_total_end-t_cam_total_start)*1000:.2f}ms")
+        obs_dict.update(self._camera_frames.capture(self.cameras))
         
         self._prev_observation = obs_dict
         # t_total_end = time.perf_counter()
         # logger.info(f"[TIMING] get_observation total: {(t_total_end-t_total_start)*1000:.2f}ms")
         return obs_dict
     
+    def check_camera_health(self) -> None:
+        if self.cameras:
+            self._camera_frames.check(self.cameras)
+
     def disconnect(self) -> None:
+        self._camera_frames.close()
         if not self.is_connected:
             return
         

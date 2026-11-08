@@ -69,3 +69,4 @@ class FrankaDualArmConfig(RobotConfig):
     action_state_log_raw_rpc: bool = False
 
     cameras: dict[str, CameraConfig] = field(default_factory=dict)
+    camera_frame_timeout_sec: float = 0.5

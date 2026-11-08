@@ -15,6 +15,7 @@ import numpy as np
 from scipy.spatial.transform import Rotation as R
 
 from lerobot.cameras import make_cameras_from_configs
+from robots.camera_health import CameraFrameBuffer
 from lerobot.robots.robot import Robot
 from lerobot.utils.errors import DeviceAlreadyConnectedError, DeviceNotConnectedError
 
@@ -228,8 +229,7 @@ class FrankaDualArm(Robot):
         self._action_state_log_count = 0
         self._camera_stop_event = threading.Event()
         self._camera_threads: dict[str, threading.Thread] = {}
-        self._frame_lock = threading.Lock()
-        self._latest_frames: dict[str, Any] = {}
+        self._camera_frames = CameraFrameBuffer(config.camera_frame_timeout_sec)
 
     @staticmethod
     def _resolve_schema_mode(schema_mode: str | None) -> str:
@@ -273,6 +273,8 @@ class FrankaDualArm(Robot):
                 self._open_both_grippers(blocking=True)
 
         try:
+            self._camera_stop_event = threading.Event()
+            self._camera_frames = CameraFrameBuffer(self.config.camera_frame_timeout_sec)
             for cam_name, cam in self.cameras.items():
                 cam.connect()
                 logger.info("[CAM] %s connected", cam_name)
@@ -943,14 +945,7 @@ class FrankaDualArm(Robot):
             right_gripper_cmd=right_cmd,
         )
 
-        latest_frames = self._snapshot_latest_frames()
-        for cam_name, cam in self.cameras.items():
-            frame = latest_frames.get(cam_name)
-            if frame is None:
-                frame = cam.read()
-                with self._frame_lock:
-                    self._latest_frames[cam_name] = frame
-            obs[cam_name] = frame
+        obs.update(self._snapshot_latest_frames())
 
         self._prev_observation = obs
         return obs
@@ -1047,33 +1042,40 @@ class FrankaDualArm(Robot):
 
     def _stop_camera_threads(self) -> None:
         self._camera_stop_event.set()
+        self._camera_frames.close()
         for thread in self._camera_threads.values():
             thread.join(timeout=1.0)
         self._camera_threads.clear()
-        self._camera_stop_event = threading.Event()
-        with self._frame_lock:
-            self._latest_frames.clear()
 
     def _camera_read_loop(self, cam_name: str, cam: Any) -> None:
-        while not self._camera_stop_event.is_set():
+        stop_event, frames = self._camera_stop_event, self._camera_frames
+        while not stop_event.is_set():
             try:
                 frame = cam.read()
-                with self._frame_lock:
-                    self._latest_frames[cam_name] = frame
-            except Exception as exc:  # noqa: BLE001
-                if self._camera_stop_event.is_set():
+                if stop_event.is_set():
                     break
-                logger.warning("[CAM] %s background read failed: %s", cam_name, exc)
-                self._camera_stop_event.wait(timeout=0.1)
-                continue
+                frames.publish(cam_name, frame)
+                frames.check([cam_name])
+            except Exception as exc:  # noqa: BLE001
+                if not stop_event.is_set():
+                    frames.fail(cam_name, exc)
+                    logger.error("[CAM] %s read failed; recording must stop: %s", cam_name, exc)
+                break
 
             # RealSense reads block naturally. This tiny wait keeps synthetic test cameras
             # from spinning a tight CPU loop while remaining effectively free in practice.
-            self._camera_stop_event.wait(timeout=0.001)
+            stop_event.wait(timeout=0.001)
 
     def _snapshot_latest_frames(self) -> dict[str, Any]:
-        with self._frame_lock:
-            return dict(self._latest_frames)
+        if not self.cameras:
+            return {}
+        if self._camera_threads:
+            return self._camera_frames.take(self.cameras)
+        return self._camera_frames.capture(self.cameras)
+
+    def check_camera_health(self) -> None:
+        if self.cameras:
+            self._camera_frames.check(self.cameras)
 
     # ==================== Features ====================
 

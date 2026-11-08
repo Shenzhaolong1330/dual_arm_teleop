@@ -17,6 +17,7 @@ from robots.dual_arm_schema import (
     metric_gripper_keys, cartesian_action_keys, command_target_action,
     recording_semantics, validate_recording_semantics, finite_gripper_value,
 )
+from robots.camera_health import CameraStreamError, check_camera_health
 from teleoperators import (
     OculusTeleopConfig,
     OculusTeleop,
@@ -559,6 +560,22 @@ def _cleanup_unsaved_dataset(dataset, dataset_path: Path) -> None:
         logging.warning("[KEEP] Preserving %d saved episodes at %s", dataset.num_episodes, dataset_path)
         return
     handle_incomplete_dataset(dataset_path)
+
+
+def _save_camera_checked_episode(robot, dataset) -> None:
+    check_camera_health(robot)
+    dataset.save_episode()
+
+
+def _discard_camera_failed_episode(dataset) -> None:
+    if dataset is None or dataset.episode_buffer is None:
+        return
+    size = dataset.episode_buffer.get("size", 0)
+    try:
+        dataset.clear_episode_buffer()
+        logging.error("[CAMERA] Discarded %d unsaved frames; completed episodes retained.", size)
+    except Exception as exc:  # noqa: BLE001
+        logging.error("[CAMERA] Failed to remove unsaved image files: %s; episode will not be saved", exc)
 
 
 def _resolve_record_dataset_root(
@@ -1281,6 +1298,7 @@ def run_mix_record_loop(
             timestamp_s = time.perf_counter() - start_episode_t
             continue
 
+        check_camera_health(robot)
         sent_action_raw = robot.send_action(sent_action)
         effective_targets = command_target_action({}, sent_action_raw, dataset.features)
         sent_action = normalize_gripper_command_keys(
@@ -1337,6 +1355,7 @@ def run_mix_record_loop(
                 frame["success_policy"] = success_policy
             if "success_inferred_from_recorded_episode" in dataset.features:
                 frame["success_inferred_from_recorded_episode"] = np.array([False], dtype=np.bool_)
+            check_camera_health(robot)
             dataset.add_frame(frame)
             saved_steps += 1
 
@@ -1445,6 +1464,7 @@ def _start_robot_action_thread(robot, action: dict[str, Any]) -> tuple[threading
 
     def worker() -> None:
         try:
+            check_camera_health(robot)
             if _is_reset_requested_action(action) and hasattr(robot, "send_action_for_recorded_reset"):
                 result["sent_action"] = robot.send_action_for_recorded_reset(action)
             else:
@@ -1557,6 +1577,7 @@ def _record_run_mix_reset_motion(
 
     def add_frame(obs_processed: dict[str, Any]) -> None:
         nonlocal saved_steps
+        check_camera_health(robot)
         _add_run_mix_record_frame(
             dataset=dataset,
             obs_processed=obs_processed,
@@ -1611,6 +1632,7 @@ def _record_standard_reset_motion(
     initial_obs_processed: dict[str, Any],
 ) -> dict[str, Any]:
     logging.info("[RECORD] Quest A pressed: recording go-home motion frames.")
+    check_camera_health(robot)
     _add_standard_record_frame(
         dataset=dataset,
         dataset_features=dataset_features,
@@ -1627,6 +1649,7 @@ def _record_standard_reset_motion(
         _clear_robot_observation_cache(robot)
         obs = robot.get_observation()
         obs_processed = robot_observation_processor(obs)
+        check_camera_health(robot)
         _add_standard_record_frame(
             dataset=dataset,
             dataset_features=dataset_features,
@@ -1644,6 +1667,7 @@ def _record_standard_reset_motion(
     _clear_robot_observation_cache(robot)
     final_obs = robot.get_observation()
     final_obs_processed = robot_observation_processor(final_obs)
+    check_camera_health(robot)
     _add_standard_record_frame(
         dataset=dataset,
         dataset_features=dataset_features,
@@ -1758,10 +1782,12 @@ def record_loop_with_recorded_resets(
                 initial_obs_processed=obs_processed,
             )
         else:
+            check_camera_health(robot)
             sent_action = robot.send_action(robot_action_to_send)
             if dataset is not None:
                 action_values = command_target_action(action_values, sent_action, dataset.features)
                 action_frame = build_dataset_frame(dataset.features, action_values, prefix=ACTION)
+                check_camera_health(robot)
                 dataset.add_frame({**observation_frame, **action_frame, "task": single_task})
             if display_data:
                 log_rerun_data(observation=obs_processed, action=action_values)
@@ -2207,7 +2233,7 @@ def run_record(record_cfg: RecordConfig):
                             inferred_from_recorded_episode=False,
                         )
                         mix_stats["success_policy"] = record_cfg.success_policy
-                    dataset.save_episode()
+                    _save_camera_checked_episode(robot, dataset)
                     saved_episode = True
                 else:
                     logging.warning(
@@ -2215,7 +2241,7 @@ def run_record(record_cfg: RecordConfig):
                         episode_idx + 1,
                     )
             elif dataset.episode_buffer is not None and dataset.episode_buffer.get("size", 0) > 0:
-                dataset.save_episode()
+                _save_camera_checked_episode(robot, dataset)
                 saved_episode = True
 
             if saved_episode:
@@ -2289,7 +2315,10 @@ def run_record(record_cfg: RecordConfig):
         return result
 
     except Exception as e:
-        logging.info(f"====== [ERROR] {e} ======")
+        logging.error("====== [ERROR] %s ======", e)
+        camera_failure = isinstance(e, CameraStreamError)
+        if camera_failure:
+            _discard_camera_failed_episode(dataset)
         if teleop is not None:
             try:
                 teleop.disconnect()
@@ -2306,8 +2335,13 @@ def run_record(record_cfg: RecordConfig):
             except Exception as cleanup_err:  # noqa: BLE001
                 logging.warning("[CLEANUP] dataset.finalize failed: %s", cleanup_err)
         dataset_path = dataset_root if dataset_root is not None else Path(HF_LEROBOT_HOME) / str(dataset_name)
-        if created_dataset:
+        if created_dataset and not camera_failure:
             _cleanup_unsaved_dataset(dataset, dataset_path)
+        elif camera_failure:
+            logging.error(
+                "[CAMERA] Recording aborted. Previously saved episodes retained in %s. "
+                "Fix the camera connection before restarting.", dataset_path,
+            )
         sys.exit(1)
 
     except KeyboardInterrupt:

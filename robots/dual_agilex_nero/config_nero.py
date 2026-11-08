@@ -55,6 +55,7 @@ class NeroDualArmConfig(RobotConfig):
     
     # Cameras
     cameras: dict[str, CameraConfig] = field(default_factory=dict)
+    camera_frame_timeout_sec: float = 0.5
     
     # Safety limits
     max_joint_velocity: float = 2.0  # rad/s
