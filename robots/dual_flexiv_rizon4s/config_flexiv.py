@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import math
 
 from lerobot.cameras import CameraConfig
 from lerobot.robots.config import RobotConfig
@@ -64,6 +65,9 @@ class FlexivDualArmConfig(RobotConfig):
     use_cartesian_servo_thread: bool = False
     cartesian_servo_hz: float = 100.0
     cartesian_servo_alpha: float = 0.35
+    # If provided, apply this fraction of each arm's nominal Cartesian stiffness.
+    cartesian_impedance_stiffness_scale: float | None = None
+    cartesian_impedance_damping_ratio: float | None = None
 
     enable_on_connect: bool = True
     clear_fault_on_connect: bool = True
@@ -87,6 +91,9 @@ class FlexivDualArmConfig(RobotConfig):
     cartesian_max_angular_vel: float = 1.2
     cartesian_max_linear_acc: float = 3.0
     cartesian_max_angular_acc: float = 6.0
+    cartesian_acceleration_scale: float | None = None
+    cartesian_command_delay_ms: float = 0.0
+    cartesian_velocity_feedforward_scale: float = 0.0
     left_mount_yaw_deg: float = 0.0
     right_mount_yaw_deg: float = 0.0
 
@@ -115,3 +122,48 @@ class FlexivDualArmConfig(RobotConfig):
     reset_opens_grippers: bool = False
     go_home_duration_sec: float | None = None
     go_home_rate_hz: float | None = None
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        damping = self.cartesian_impedance_damping_ratio
+        if damping is not None and (
+            isinstance(damping, bool) or not isinstance(damping, (int, float)) or not 0.3 <= damping <= 0.8
+        ):
+            raise ValueError("cartesian_impedance_damping_ratio must be in [0.3, 0.8].")
+        scale = self.cartesian_acceleration_scale
+        if scale is not None and (
+            isinstance(scale, bool)
+            or not isinstance(scale, (int, float))
+            or not math.isfinite(scale)
+            or scale <= 0.0
+        ):
+            raise ValueError("cartesian_acceleration_scale must be finite and positive.")
+        delay_ms = self.cartesian_command_delay_ms
+        if (
+            isinstance(delay_ms, bool)
+            or not isinstance(delay_ms, (int, float))
+            or not math.isfinite(delay_ms)
+            or delay_ms < 0.0
+        ):
+            raise ValueError("cartesian_command_delay_ms must be finite and nonnegative.")
+        if delay_ms > 0.0 and not self.use_cartesian_servo_thread:
+            raise ValueError("cartesian_command_delay_ms requires the Cartesian servo thread.")
+        velocity_scale = self.cartesian_velocity_feedforward_scale
+        if (
+            isinstance(velocity_scale, bool)
+            or not isinstance(velocity_scale, (int, float))
+            or not 0.0 <= velocity_scale <= 1.0
+        ):
+            raise ValueError("cartesian_velocity_feedforward_scale must be in [0, 1].")
+        if velocity_scale > 0.0 and not self.use_cartesian_servo_thread:
+            raise ValueError("cartesian_velocity_feedforward_scale requires the Cartesian servo thread.")
+
+    @property
+    def rdk_cartesian_limits(self) -> tuple[float, float, float, float]:
+        scale = 1.0 if self.cartesian_acceleration_scale is None else self.cartesian_acceleration_scale
+        return (
+            self.cartesian_max_linear_vel,
+            self.cartesian_max_angular_vel,
+            self.cartesian_max_linear_acc * scale,
+            self.cartesian_max_angular_acc * scale,
+        )

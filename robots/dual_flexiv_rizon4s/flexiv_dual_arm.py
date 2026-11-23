@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 import logging
 import threading
 import time
@@ -99,6 +100,18 @@ class FlexivDualArm(Robot):
     def __init__(self, config: FlexivDualArmConfig):
         super().__init__(config)
         self.config = config
+        impedance_scale = config.cartesian_impedance_stiffness_scale
+        if impedance_scale is not None and (
+            isinstance(impedance_scale, bool)
+            or not isinstance(impedance_scale, (int, float))
+            or not 0.0 < impedance_scale <= 1.0
+        ):
+            raise ValueError("cartesian_impedance_stiffness_scale must be in (0, 1].")
+        if (
+            (impedance_scale is not None or config.cartesian_impedance_damping_ratio is not None)
+            and not config.switch_cartesian_mode_on_connect
+        ):
+            raise ValueError("Explicit Cartesian impedance requires switching to Cartesian mode.")
         if config.gripper_control_mode not in {"move", "force_feedback"}:
             raise ValueError("gripper_control_mode must be 'move' or 'force_feedback'.")
         for field in ("gripper_feedback_force_limit", "gripper_feedback_timeout_sec"):
@@ -299,6 +312,26 @@ class FlexivDualArm(Robot):
                     "`switch_cartesian_mode_on_connect: false` in flexiv_config.yaml."
                 ) from exc
             robot.SetForceControlAxis([False, False, False, False, False, False])
+            impedance_scale = self.config.cartesian_impedance_stiffness_scale
+            damping = self.config.cartesian_impedance_damping_ratio
+            if impedance_scale is not None or damping is not None:
+                nominal_stiffness = np.asarray(robot.info().K_x_nom, dtype=float)
+                if (
+                    nominal_stiffness.shape != (6,)
+                    or not np.all(np.isfinite(nominal_stiffness))
+                    or np.any(nominal_stiffness <= 0.0)
+                ):
+                    raise RuntimeError(f"Invalid nominal Cartesian stiffness on {side} Flexiv arm")
+                scale = impedance_scale if impedance_scale is not None else 1.0
+                stiffness = (nominal_stiffness * scale).tolist()
+                if damping is None:
+                    robot.SetCartesianImpedance(stiffness)
+                else:
+                    robot.SetCartesianImpedance(stiffness, [damping] * 6)
+                logger.info(
+                    "[FLEXIV] %s Cartesian stiffness=%s (scale=%.2f), damping ratio=%.2f",
+                    side, stiffness, scale, 0.7 if damping is None else damping,
+                )
 
     def _should_setup_grippers_on_connect(self) -> bool:
         if not self.config.use_gripper or self.config.debug:
@@ -559,6 +592,8 @@ class FlexivDualArm(Robot):
             time.sleep(0.2)
 
     def disconnect(self) -> None:
+        # End the command stream before blocking camera/device teardown.
+        self._stop_cartesian_servo_thread()
         try:
             self._close_gripper_feedback()
         except Exception as exc:
@@ -571,7 +606,6 @@ class FlexivDualArm(Robot):
             and self._right_gripper is None
         ):
             return
-        self._stop_cartesian_servo_thread()
         if self._camera_threads:
             self._stop_cameras()
         if self.config.stop_grippers_on_disconnect:
@@ -694,18 +728,24 @@ class FlexivDualArm(Robot):
             for index, axis in enumerate(AXES):
                 action[f"{side}_delta_ee_pose.{axis}"] = float(public_delta[index])
 
-    def _send_cartesian_pose_targets(self, target_left: np.ndarray, target_right: np.ndarray) -> None:
+    def _send_cartesian_pose_targets(
+        self,
+        target_left: np.ndarray,
+        target_right: np.ndarray,
+        *,
+        target_velocities: tuple[list[float], list[float]] | None = None,
+    ) -> None:
         zero_cartesian = [0.0] * 6
+        left_velocity, right_velocity = target_velocities or (zero_cartesian, zero_cartesian)
+        motion_limits = self.config.rdk_cartesian_limits
+
         def send_left() -> None:
             with self._left_robot_lock:
                 self._left_robot.SendCartesianMotionForce(
                     target_left.tolist(),
                     zero_cartesian,
-                    zero_cartesian,
-                    self.config.cartesian_max_linear_vel,
-                    self.config.cartesian_max_angular_vel,
-                    self.config.cartesian_max_linear_acc,
-                    self.config.cartesian_max_angular_acc,
+                    left_velocity,
+                    *motion_limits,
                 )
 
         def send_right() -> None:
@@ -713,11 +753,8 @@ class FlexivDualArm(Robot):
                 self._right_robot.SendCartesianMotionForce(
                     target_right.tolist(),
                     zero_cartesian,
-                    zero_cartesian,
-                    self.config.cartesian_max_linear_vel,
-                    self.config.cartesian_max_angular_vel,
-                    self.config.cartesian_max_linear_acc,
-                    self.config.cartesian_max_angular_acc,
+                    right_velocity,
+                    *motion_limits,
                 )
 
         if self.config.send_arms_parallel:
@@ -855,6 +892,18 @@ class FlexivDualArm(Robot):
             float(self.config.cartesian_servo_hz),
             float(self.config.cartesian_servo_alpha),
         )
+        if self.config.cartesian_acceleration_scale is not None or self.config.cartesian_command_delay_ms > 0:
+            logger.info(
+                "[FLEXIV] RDK Cartesian limits: linear_vel=%.3f angular_vel=%.3f "
+                "linear_acc=%.3f angular_acc=%.3f, host TCP command delay=%.1f ms",
+                *self.config.rdk_cartesian_limits,
+                self.config.cartesian_command_delay_ms,
+            )
+        if self.config.cartesian_velocity_feedforward_scale > 0.0:
+            logger.info(
+                "[FLEXIV] RDK Cartesian target velocity feedforward scale=%.2f",
+                self.config.cartesian_velocity_feedforward_scale,
+            )
 
     def _stop_cartesian_servo_thread(self) -> None:
         self._servo_stop_event.set()
@@ -863,11 +912,19 @@ class FlexivDualArm(Robot):
             thread.join(timeout=2.0)
             if thread.is_alive():
                 logger.warning("[FLEXIV] Cartesian servo thread did not stop cleanly")
+                return  # A reset must not clear the stop event of a still-running thread.
         self._servo_thread = None
 
     def _cartesian_servo_loop(self) -> None:
         period_s = 1.0 / max(1.0, float(self.config.cartesian_servo_hz))
         alpha = float(np.clip(self.config.cartesian_servo_alpha, 0.01, 1.0))
+        delay_s = self.config.cartesian_command_delay_ms / 1000.0
+        use_velocity_feedforward = self.config.cartesian_velocity_feedforward_scale > 0.0
+        previous_command: tuple[float, np.ndarray, np.ndarray] | None = None
+        pending_commands: deque[tuple[float, np.ndarray, np.ndarray]] = deque()
+        with self._servo_lock:
+            delivered_left = self._servo_left_command_pose7.copy()
+            delivered_right = self._servo_right_command_pose7.copy()
         count = 0
         while not self._servo_stop_event.is_set():
             loop_start_t = time.perf_counter()
@@ -887,9 +944,32 @@ class FlexivDualArm(Robot):
                 left_command = self._servo_left_command_pose7.copy()
                 right_command = self._servo_right_command_pose7.copy()
 
+            if delay_s > 0.0:
+                pending_commands.append((loop_start_t + delay_s, left_command, right_command))
+                # Dispatch only the most recent due pair if the loop has fallen behind.
+                while pending_commands and pending_commands[0][0] <= loop_start_t:
+                    _, delivered_left, delivered_right = pending_commands.popleft()
+                left_command, right_command = delivered_left, delivered_right
+
+            if self._servo_stop_event.is_set():
+                break
             try:
                 send_start_t = time.perf_counter()
-                self._send_cartesian_pose_targets(left_command, right_command)
+                velocities = None
+                if previous_command is not None:
+                    previous_t, previous_left, previous_right = previous_command
+                    elapsed = loop_start_t - previous_t
+                    if 0.0 < elapsed <= 2.0 * period_s:
+                        velocities = (
+                            self._cartesian_target_velocity(previous_left, left_command, elapsed),
+                            self._cartesian_target_velocity(previous_right, right_command, elapsed),
+                        )
+                if velocities is None:
+                    self._send_cartesian_pose_targets(left_command, right_command)
+                else:
+                    self._send_cartesian_pose_targets(left_command, right_command, target_velocities=velocities)
+                if use_velocity_feedforward:
+                    previous_command = (loop_start_t, left_command, right_command)
                 send_ms = (time.perf_counter() - send_start_t) * 1000.0
             except Exception as exc:  # noqa: BLE001
                 # Surface a failed hardware send to the recording thread. Do not
@@ -917,6 +997,19 @@ class FlexivDualArm(Robot):
 
             elapsed_s = time.perf_counter() - loop_start_t
             self._servo_stop_event.wait(timeout=max(0.0, period_s - elapsed_s))
+
+    def _cartesian_target_velocity(
+        self, previous_pose: np.ndarray, current_pose: np.ndarray, elapsed: float
+    ) -> list[float]:
+        scale = self.config.cartesian_velocity_feedforward_scale
+        linear = (current_pose[:3] - previous_pose[:3]) * (scale / elapsed)
+        previous_rotation = Rotation.from_quat(_rdk_quat_wxyz_to_scipy_xyzw(previous_pose[3:]))
+        current_rotation = Rotation.from_quat(_rdk_quat_wxyz_to_scipy_xyzw(current_pose[3:]))
+        # Left multiplication gives angular velocity about the controller's fixed axes.
+        angular = (current_rotation * previous_rotation.inv()).as_rotvec() * (scale / elapsed)
+        linear = _clip_norm(linear, scale * self.config.cartesian_max_linear_vel)
+        angular = _clip_norm(angular, scale * self.config.cartesian_max_angular_vel)
+        return np.concatenate((linear, angular)).tolist()
 
     def _check_cartesian_servo_error(self) -> None:
         if self.config.use_cartesian_servo_thread and self._servo_error is not None:

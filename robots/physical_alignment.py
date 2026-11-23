@@ -62,7 +62,38 @@ def physical_metadata(config):
             runtime["status"] = "legacy_unverified"
     encoded = json.dumps(runtime, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
     runtime["sha256"] = hashlib.sha256(encoded).hexdigest()
-    return {"physical_contract": contract, "physical_calibration": runtime}
+    metadata = {"physical_contract": contract, "physical_calibration": runtime}
+    limits = getattr(config, "rdk_cartesian_limits", None)
+    if limits is not None and (
+        config.cartesian_acceleration_scale is not None
+        or limits != (
+            type(config).cartesian_max_linear_vel,
+            type(config).cartesian_max_angular_vel,
+            type(config).cartesian_max_linear_acc,
+            type(config).cartesian_max_angular_acc,
+        )
+    ):
+        linear_vel, angular_vel, linear_acc, angular_acc = limits
+        metadata["flexiv_rdk_cartesian_limits"] = {
+            "max_linear_vel_m_s": linear_vel,
+            "max_angular_vel_rad_s": angular_vel,
+            "max_linear_acc_m_s2": linear_acc,
+            "max_angular_acc_rad_s2": angular_acc,
+        }
+    delay_ms = getattr(config, "cartesian_command_delay_ms", 0.0)
+    if "flexiv_rdk_cartesian_limits" in metadata or delay_ms > 0.0:
+        metadata["flexiv_cartesian_command_delay_ms"] = delay_ms
+    velocity_scale = getattr(config, "cartesian_velocity_feedforward_scale", 0.0)
+    if velocity_scale > 0.0:
+        metadata["flexiv_cartesian_velocity_feedforward_scale"] = velocity_scale
+    stiffness_scale = getattr(config, "cartesian_impedance_stiffness_scale", None)
+    damping = getattr(config, "cartesian_impedance_damping_ratio", None)
+    if stiffness_scale is not None or damping is not None:
+        metadata["flexiv_cartesian_impedance"] = {
+            "stiffness_scale": 1.0 if stiffness_scale is None else stiffness_scale,
+            "damping_ratio": 0.7 if damping is None else damping,
+        }
+    return metadata
 
 
 def require_cross_body_alignment(info):

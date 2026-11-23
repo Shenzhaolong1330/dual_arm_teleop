@@ -175,6 +175,8 @@ def _load_robot_detail_cfg(
     scripts_dir: Path,
     project_root: Path,
     explicit_path: str | Path | None = None,
+    *,
+    run_mode: str = RUN_MODE_RECORD,
 ) -> Dict[str, Any]:
     das_config_path = _resolve_das_config_path(
         robot_type,
@@ -195,7 +197,61 @@ def _load_robot_detail_cfg(
         raise ValueError(
             f"Robot config is missing required section(s) {missing}: {das_config_path}"
         )
-    return {key: copy.deepcopy(detail_cfg[key]) for key in ROBOT_DETAIL_CONFIG_KEYS}
+    details = {key: copy.deepcopy(detail_cfg[key]) for key in ROBOT_DETAIL_CONFIG_KEYS}
+    if robot_type != "flexiv_dual_arm" or run_mode not in (RUN_MODE_RECORD, RUN_MODE_POLICY):
+        return details
+    if run_mode == RUN_MODE_RECORD and (
+        "controller_response_config" not in detail_cfg and "controller_response" not in detail_cfg
+    ):
+        return details
+
+    response_cfg = detail_cfg
+    response_path = das_config_path
+    config_key = (
+        "controller_response_config" if "controller_response_config" in detail_cfg else "policy_response_config"
+    )
+    if config_key in detail_cfg:
+        config_reference = detail_cfg[config_key]
+        if not isinstance(config_reference, str) or not config_reference.strip():
+            raise ValueError(f"{config_key} must be a file path in {das_config_path}")
+        response_path = das_config_path.resolve().parent / Path(config_reference).expanduser()
+        with response_path.open() as handle:
+            response_cfg = yaml.safe_load(handle)
+        if not isinstance(response_cfg, dict):
+            raise ValueError(f"Flexiv controller response config must be a mapping: {response_path}")
+    elif "controller_response" not in detail_cfg and "policy_response" not in detail_cfg:
+        return details
+
+    selection_key = "controller_response" if "controller_response" in response_cfg else "policy_response"
+    name = response_cfg.get(selection_key)
+    presets = response_cfg.get(f"{selection_key}_profiles")
+    if not isinstance(presets, dict) or not isinstance(name, str) or name not in presets:
+        raise ValueError(
+            f"Invalid Flexiv controller_response {name!r} in {response_path}; "
+            "select a name from controller_response_profiles."
+        )
+    preset = presets[name]
+    fields = {
+        "use_cartesian_servo_thread",
+        "cartesian_servo_hz",
+        "cartesian_servo_alpha",
+        "max_cartesian_delta",
+        "max_rotation_delta",
+        "cartesian_max_linear_vel",
+        "cartesian_max_angular_vel",
+        "cartesian_max_linear_acc",
+        "cartesian_max_angular_acc",
+        "cartesian_acceleration_scale",
+        "cartesian_command_delay_ms",
+        "cartesian_velocity_feedforward_scale",
+        "cartesian_impedance_stiffness_scale",
+        "cartesian_impedance_damping_ratio",
+    }
+    if not isinstance(preset, dict) or set(preset) - fields:
+        raise ValueError(f"Invalid Flexiv controller_response settings for {name!r} in {response_path}")
+    details["robot"].update({key: value for key, value in preset.items() if value is not None})
+    details["controller_response"] = name
+    return details
 
 
 def _hydrate_record_robot_details(
@@ -215,12 +271,14 @@ def _hydrate_record_robot_details(
         scripts_dir=scripts_dir,
         project_root=project_root,
         explicit_path=explicit_path,
+        run_mode=str(hydrated.get("run_mode", RUN_MODE_RECORD)).strip().lower(),
     )
     for key in ROBOT_DETAIL_CONFIG_KEYS:
         if isinstance(hydrated.get(key), dict):
             hydrated[key] = _deep_merge_dicts(detail_cfg[key], hydrated[key])
         else:
             hydrated[key] = detail_cfg[key]
+    hydrated["controller_response"] = detail_cfg.get("controller_response")
     return hydrated
 
 
@@ -323,6 +381,7 @@ class RecordConfig:
         )
         self.user_info: str = cfg.get("user_notes", None)
         self.run_mode: str = str(cfg.get("run_mode", RUN_MODE_RECORD)).strip().lower()
+        self.controller_response: str | None = cfg.get("controller_response")
         if self.run_mode not in VALID_RUN_MODES:
             raise ValueError(
                 f"Unsupported `record.run_mode`: {self.run_mode!r}. "
@@ -1948,7 +2007,19 @@ def run_record(record_cfg: RecordConfig):
             record_cfg.robot_type,
             **robot_config_kwargs,
         )
-        
+        if record_cfg.robot_type == "flexiv_dual_arm":
+            _, _, linear_acc, angular_acc = robot_config.rdk_cartesian_limits
+            logging.info(
+                "[FLEXIV] controller_response=%s mode=%s alpha=%.3f "
+                "linear_acc=%.2f m/s^2 angular_acc=%.2f rad/s^2 command_delay=%.1f ms",
+                record_cfg.controller_response or "default",
+                record_cfg.run_mode,
+                robot_config.cartesian_servo_alpha,
+                linear_acc,
+                angular_acc,
+                robot_config.cartesian_command_delay_ms,
+            )
+
         # Initialize the robot dynamically based on robot_type
         robot = create_robot(record_cfg.robot_type, robot_config)
 

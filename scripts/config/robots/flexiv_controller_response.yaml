@@ -1,0 +1,34 @@
+# Flexiv TCP controller response for run_record and run_policy. Restart after editing.
+# Options: standard | responsive | slow. Mixed mode uses flexiv_config.yaml.
+controller_response: standard
+
+controller_response_profiles:
+  # Original collection/training/deployment settings.
+  standard: &standard
+    use_cartesian_servo_thread: true
+    cartesian_servo_hz: 200.0
+    cartesian_servo_alpha: 0.25
+    max_cartesian_delta: 0.02                  # m per action
+    max_rotation_delta: 0.04                   # rad per action
+    cartesian_max_linear_vel: 0.8              # m/s
+    cartesian_max_angular_vel: 1.2             # rad/s
+    cartesian_max_linear_acc: 3.0              # m/s^2, before scaling
+    cartesian_max_angular_acc: 6.0             # rad/s^2, before scaling
+    cartesian_acceleration_scale: null        # inherit 1.0
+    cartesian_command_delay_ms: null           # inherit 0 ms
+    cartesian_velocity_feedforward_scale: null # inherit 0
+    # Both null leave impedance under the robot's existing controller settings.
+    cartesian_impedance_stiffness_scale: null  # (0, 1] times nominal stiffness
+    cartesian_impedance_damping_ratio: null    # [0.3, 0.8], same ratio for all six axes
+    # When only damping is set, nominal stiffness is applied. When only
+    # stiffness is set, RDK's default damping ratio of 0.7 is applied.
+
+  # Override any setting above here to tune a single profile.
+  responsive:
+    <<: *standard
+    cartesian_servo_alpha: 0.70
+    cartesian_acceleration_scale: 1.2
+  slow:
+    <<: *standard
+    cartesian_servo_alpha: 0.02
+    cartesian_acceleration_scale: 0.5

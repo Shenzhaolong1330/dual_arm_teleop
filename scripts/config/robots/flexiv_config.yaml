@@ -1,5 +1,8 @@
 # Flexiv Rizon4s dual-arm hardware-side configuration loaded by scripts/core/run_record.py
 # when record.robot_type is flexiv_dual_arm.
+# Controller response presets apply to run_record and run_policy. Mixed mode uses the settings below.
+controller_response_config: flexiv_controller_response.yaml
+
 teleop:
   control_mode: "oculus"
   dual_arm: true

@@ -33,6 +33,47 @@ class ForceModeReadinessTests(unittest.TestCase):
             unittest.mock.call.SetForceControlAxis([False] * 6),
         ])
 
+    def test_explicit_impedance_is_applied_after_entering_cartesian_mode(self):
+        adapter = self.make_adapter(cartesian_impedance_stiffness_scale=0.8)
+        controller = Mock()
+        controller.primitive_states.return_value = {"terminated": True}
+        controller.info.return_value = SimpleNamespace(K_x_nom=[1000, 1200, 1400, 100, 120, 140])
+        adapter._finish_prepare_robot("right", controller)
+        self.assertEqual(controller.method_calls[-4:], [
+            unittest.mock.call.SwitchMode("cartesian"),
+            unittest.mock.call.SetForceControlAxis([False] * 6),
+            unittest.mock.call.info(),
+            unittest.mock.call.SetCartesianImpedance([800.0, 960.0, 1120.0, 80.0, 96.0, 112.0]),
+        ])
+
+    def test_setting_damping_alone_applies_nominal_stiffness(self):
+        adapter = self.make_adapter(cartesian_impedance_damping_ratio=0.65)
+        adapter._zero_ft_sensor = Mock()
+        controller = Mock()
+        nominal = [1000.0, 1200.0, 1400.0, 100.0, 120.0, 140.0]
+        controller.info.return_value = SimpleNamespace(K_x_nom=nominal)
+        adapter._finish_prepare_robot("left", controller)
+        controller.SetCartesianImpedance.assert_called_once_with(nominal, [0.65] * 6)
+
+    def test_explicit_damping_respects_the_rdk_range(self):
+        for value in (0.29, 0.81, True, float("nan")):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "damping_ratio"):
+                self.make_adapter(cartesian_impedance_damping_ratio=value)
+
+    def test_explicit_impedance_rejects_invalid_controller_stiffness(self):
+        adapter = self.make_adapter(cartesian_impedance_stiffness_scale=1.0)
+        adapter._zero_ft_sensor = Mock()
+        controller = Mock()
+        controller.info.return_value = SimpleNamespace(K_x_nom=[1000, 1000, 0, 100, 100, 100])
+        with self.assertRaisesRegex(RuntimeError, "Invalid nominal Cartesian stiffness"):
+            adapter._finish_prepare_robot("left", controller)
+        controller.SetCartesianImpedance.assert_not_called()
+
+    def test_explicit_impedance_scale_must_be_positive_and_at_most_nominal(self):
+        for value in (0.0, 1.1, True, float("nan")):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "stiffness_scale"):
+                self.make_adapter(cartesian_impedance_stiffness_scale=value)
+
     def test_zero_failure_prevents_entering_cartesian_mode(self):
         adapter = self.make_adapter()
         adapter._zero_ft_sensor = Mock(side_effect=RuntimeError("zero failed"))

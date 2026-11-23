@@ -209,6 +209,15 @@ def validate_recording_semantics(info, features, expected_semantics=None) -> Non
     if metric_gripper_keys(features) and info.get(GRIPPER_ACTION_SEMANTICS_KEY) != GRIPPER_ACTION_SEMANTICS:
         raise ValueError("Cannot resume old/unknown gripper action semantics; use a new dataset name/root")
     expected = recording_semantics(features) if expected_semantics is None else expected_semantics
+    if expected_semantics is not None:
+        for key in (
+            "flexiv_rdk_cartesian_limits",
+            "flexiv_cartesian_command_delay_ms",
+            "flexiv_cartesian_velocity_feedforward_scale",
+            "flexiv_cartesian_impedance",
+        ):
+            if key in info and key not in expected:
+                raise ValueError(f"Cannot resume different/unknown {key}; use a new dataset name/root")
     for key, value in expected.items():
         if info.get(key) != value:
             raise ValueError(f"Cannot resume different/unknown {key}; use a new dataset name/root")
