@@ -1,6 +1,6 @@
 # Flexiv TCP controller response for run_record and run_policy. Restart after editing.
 # Options: standard | responsive | slow. Mixed mode uses flexiv_config.yaml.
-controller_response: standard
+controller_response: responsive
 
 controller_response_profiles:
   # Original collection/training/deployment settings.

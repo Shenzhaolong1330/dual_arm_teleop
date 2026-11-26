@@ -7,6 +7,11 @@ from typing import Any, Mapping
 
 
 CROSS_EMBODIMENT_PROFILE = "cross_embodiment_v1"
+_PROFILE_OVERRIDES = {
+    CROSS_EMBODIMENT_PROFILE: {},
+    "flexiv_responsive_v1": {"action_smoothing_min_cutoff": 5.0},
+    "flexiv_slow_v1": {"action_smoothing_min_cutoff": 0.435},
+}
 _PARAMETERS = {
     "left_pose_scaler": [1.0, 1.0],
     "right_pose_scaler": [1.0, 1.0],
@@ -33,9 +38,10 @@ MAPPING_KEYS = (
 
 
 def processing_profile_parameters(name: str = CROSS_EMBODIMENT_PROFILE) -> dict[str, Any]:
-    if name != CROSS_EMBODIMENT_PROFILE:
+    overrides = _PROFILE_OVERRIDES.get(name)
+    if overrides is None:
         raise ValueError(f"Unknown Quest processing_profile: {name!r}")
-    return deepcopy(_PARAMETERS)
+    return deepcopy({**_PARAMETERS, **overrides})
 
 
 def resolve_processing_config(config: Mapping[str, Any]) -> dict[str, Any]:

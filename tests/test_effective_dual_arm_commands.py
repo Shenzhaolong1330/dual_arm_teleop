@@ -88,6 +88,120 @@ class EffectiveCommandsTest(unittest.TestCase):
         robot.is_connected = True
         return robot
 
+    def test_nero_refuses_old_differential_server_before_any_gripper_or_arm_write(self):
+        robot = self.nero(cartesian_protocol="v2")
+        rpc = Mock()
+        rpc.get_teleop_protocol.return_value = dict(
+            protocol="nero.cartesian-target.v2", controller="differential_servo",
+            clutch_gate="explicit_hold_v1", controller_revision="joint_idle_hold_v8")
+        with patch("robots.dual_agilex_nero.nero_dual_arm.NeroDualArmClient", return_value=rpc):
+            with self.assertRaisesRegex(RuntimeError, "old servo"):
+                robot.check_nero_connection()
+        rpc.close.assert_called_once()
+        self.assertEqual([x[0] for x in rpc.method_calls], ["get_teleop_protocol", "close"])
+
+    def test_nero_accepts_projected_posture_server_with_readonly_handshake(self):
+        robot = self.nero(cartesian_protocol="v2")
+        rpc = Mock()
+        rpc.get_teleop_protocol.return_value = dict(
+            protocol="nero.cartesian-target.v2", controller="differential_servo",
+            clutch_gate="explicit_hold_v1", controller_revision="reference_horizon_v15",
+            reference_tracking="internal_joint_reference_v1",
+            reference_velocity="finite_input_horizon_v1", measured_feedback=False,
+            same_grip_target="preserve_bounded_goal_v1",
+            posture_drive="task_velocity_capped_v1",
+            grip_reengage="brake_then_reanchor_v1",
+            stationary_redundancy="zero_posture_drive_bounded_braking_v1",
+            redundancy_control="projected_clutch_posture_v1", tcp_offset_rpy=[0]*6)
+        for side in ("left", "right"):
+            getattr(rpc, side+"_robot_get_ee_pose").return_value = np.zeros(6)
+            getattr(rpc, side+"_robot_get_joint_positions").return_value = np.zeros(7)
+        with patch("robots.dual_agilex_nero.nero_dual_arm.NeroDualArmClient", return_value=rpc):
+            self.assertIs(robot.check_nero_connection(), rpc)
+        self.assertTrue(robot._supports_servo_gate)
+        self.assertTrue(all("get" in call[0] for call in rpc.method_calls))
+
+    def test_nero_rejects_cascaded_feedback_server_before_hardware_reads(self):
+        robot = self.nero(cartesian_protocol="v2")
+        rpc = Mock()
+        rpc.get_teleop_protocol.return_value = dict(
+            protocol="nero.cartesian-target.v2",controller="differential_servo",
+            clutch_gate="explicit_hold_v1",redundancy_control="projected_clutch_posture_v1",
+            same_grip_target="preserve_bounded_goal_v1",posture_drive="task_velocity_capped_v1",
+            grip_reengage="brake_then_reanchor_v1",
+            stationary_redundancy="zero_posture_drive_bounded_braking_v1",
+            controller_revision="bounded_incremental_hold_v14",measured_feedback=True)
+        with patch("robots.dual_agilex_nero.nero_dual_arm.NeroDualArmClient",return_value=rpc):
+            with self.assertRaisesRegex(RuntimeError,"v15"):
+                robot.check_nero_connection()
+        self.assertEqual([call[0] for call in rpc.method_calls],["get_teleop_protocol","close"])
+
+    def test_nero_accepts_direct_ik_without_requiring_retired_outer_loop(self):
+        robot = self.nero(cartesian_protocol="v2")
+        rpc = Mock()
+        rpc.get_teleop_protocol.return_value = dict(
+            protocol="nero.cartesian-target.v2", controller="direct_pose_ik",
+            controller_revision="bounded_direct_pose_ik_v19", clutch_gate="explicit_hold_v1",
+            command_delivery="one_target_one_js_v1",
+            reference_tracking="accepted_command_fk_v1", ik_bounds="original_output_box_v1",
+            partial_target="command_fk_receipt_v1", tcp_offset_rpy=[0]*6)
+        for side in ("left", "right"):
+            getattr(rpc, side+"_robot_get_ee_pose").return_value = np.zeros(6)
+            getattr(rpc, side+"_robot_get_joint_positions").return_value = np.zeros(7)
+        with patch("robots.dual_agilex_nero.nero_dual_arm.NeroDualArmClient", return_value=rpc):
+            self.assertIs(robot.check_nero_connection(), rpc)
+        self.assertTrue(robot._supports_servo_gate)
+        self.assertTrue(all("get" in call[0] for call in rpc.method_calls))
+
+    def test_nero_rejects_incomplete_direct_protocol_before_hardware_reads(self):
+        robot = self.nero(cartesian_protocol="v2")
+        rpc = Mock()
+        rpc.get_teleop_protocol.return_value = dict(
+            protocol="nero.cartesian-target.v2", controller="direct_pose_ik",
+            controller_revision="direct_pose_ik_v16", clutch_gate="explicit_hold_v1")
+        with patch("robots.dual_agilex_nero.nero_dual_arm.NeroDualArmClient", return_value=rpc):
+            with self.assertRaisesRegex(RuntimeError, "direct IK protocol"):
+                robot.check_nero_connection()
+        self.assertEqual([call[0] for call in rpc.method_calls], ["get_teleop_protocol", "close"])
+
+    def test_nero_rejects_v16_that_can_accumulate_unsent_cartesian_goals(self):
+        robot = self.nero(cartesian_protocol="v2")
+        rpc = Mock()
+        rpc.get_teleop_protocol.return_value = dict(
+            protocol="nero.cartesian-target.v2", controller="direct_pose_ik",
+            controller_revision="direct_pose_ik_v16", clutch_gate="explicit_hold_v1",
+            command_delivery="one_target_one_js_v1", reference_tracking="previous_solution_seed_v1")
+        with patch("robots.dual_agilex_nero.nero_dual_arm.NeroDualArmClient", return_value=rpc):
+            with self.assertRaisesRegex(RuntimeError, "v19 SDK-boundary"):
+                robot.check_nero_connection()
+        self.assertEqual([call[0] for call in rpc.method_calls], ["get_teleop_protocol", "close"])
+
+    def test_nero_refuses_running_v11_before_any_camera_gripper_or_motion(self):
+        robot = self.nero(cartesian_protocol="v2")
+        rpc = Mock()
+        rpc.get_teleop_protocol.return_value = dict(
+            protocol="nero.cartesian-target.v2", controller="differential_servo",
+            clutch_gate="explicit_hold_v1", controller_revision="bounded_task_settling_v11",
+            redundancy_control="projected_clutch_posture_v1", tcp_offset_rpy=[0]*6)
+        with patch("robots.dual_agilex_nero.nero_dual_arm.NeroDualArmClient", return_value=rpc):
+            with self.assertRaisesRegex(RuntimeError, "has not loaded.*v13"):
+                robot.check_nero_connection()
+        self.assertEqual([x[0] for x in rpc.method_calls], ["get_teleop_protocol", "close"])
+
+    def test_nero_refuses_v13_that_reanchors_inside_the_same_grip(self):
+        robot=self.nero(cartesian_protocol="v2")
+        rpc=Mock()
+        rpc.get_teleop_protocol.return_value=dict(
+            protocol="nero.cartesian-target.v2",controller="differential_servo",
+            clutch_gate="explicit_hold_v1",controller_revision="bounded_idle_hold_v13",
+            redundancy_control="projected_clutch_posture_v1",
+            grip_reengage="brake_then_reanchor_v1",
+            stationary_redundancy="zero_posture_drive_bounded_braking_v1")
+        with patch("robots.dual_agilex_nero.nero_dual_arm.NeroDualArmClient",return_value=rpc):
+            with self.assertRaisesRegex(RuntimeError,"incremental hold fix.*v14"):
+                robot.check_nero_connection()
+        self.assertEqual([x[0] for x in rpc.method_calls],["get_teleop_protocol","close"])
+
     def flexiv(self, threaded=False, **overrides):
         values = dict(cameras={}, debug=False, use_gripper=True, calibration_dir=self.root,
                       max_cartesian_delta=0.02, max_rotation_delta=0.04,
@@ -147,18 +261,18 @@ class EffectiveCommandsTest(unittest.TestCase):
             with self.subTest(extra=extra), self.assertRaises(ValueError):
                 self.nero(**extra)
 
-    def test_nero_deadband_rate_limit_debug_and_rejection(self):
+    def test_nero_small_motion_rate_limit_debug_and_rejection(self):
         requested = action([0.0005, 0, 0, 0, 0, 0], [0.01, 0, 0, 0, 0, 0])
         robot = self.nero()
         returned = robot.send_action(requested)
-        np.testing.assert_array_equal(vector(returned), 0)
+        np.testing.assert_allclose(vector(returned), vector(requested))
         np.testing.assert_allclose(vector(returned, "right"), vector(requested, "right"))
-        self.assertEqual(robot._robot.servo_p_OL.call_count, 1)
+        self.assertEqual(robot._robot.servo_p_OL.call_count, 2)
         self.assertEqual(robot._robot.servo_p_OL.call_args.args[0], "right_robot")
         with patch.object(robot, "_should_send_action", return_value=False):
             returned = robot.send_action(requested)
         np.testing.assert_array_equal(vector(returned, "right"), 0)
-        self.assertEqual(robot._robot.servo_p_OL.call_count, 1)
+        self.assertEqual(robot._robot.servo_p_OL.call_count, 2)
         robot.config.debug = True
         returned = robot.send_action(requested)
         np.testing.assert_array_equal(vector(returned, "right"), 0)
@@ -166,6 +280,47 @@ class EffectiveCommandsTest(unittest.TestCase):
         robot._robot.servo_p_OL.return_value = False
         with patch.object(robot, "_should_send_action", return_value=True), self.assertRaisesRegex(RuntimeError, "rejected"):
             robot.send_action(requested)
+
+    def test_nero_gripper_exact_endpoints_survive_analog_deadband(self):
+        robot = self.nero()
+        robot._left_gripper_target_width = .0003
+        self.assertEqual(robot.handle_gripper("left", 0.), 0.)
+        robot._robot.left_gripper_goto.assert_called_once_with(width=0., force=2.)
+        robot.handle_gripper("left", 0.)
+        self.assertEqual(robot._robot.left_gripper_goto.call_count, 1)
+        maximum = robot.config.gripper_max_open
+        robot._right_gripper_target_width = maximum - .0003
+        self.assertEqual(robot.handle_gripper("right", maximum), maximum)
+        robot._robot.right_gripper_goto.assert_called_once_with(width=maximum, force=2.)
+        robot._left_gripper_target_width = .04
+        self.assertEqual(robot.handle_gripper("left", .0401), .04)
+        self.assertEqual(robot._robot.left_gripper_goto.call_count, 1)
+
+    def test_nero_grip_release_bypasses_rate_limit_and_sends_no_delta(self):
+        robot = self.nero(use_gripper=False, cartesian_protocol="v2")
+        robot._supports_servo_gate = True
+        robot._servo_gate_enabled = {"left": True, "right": True}
+        values = dict(action([.01, 0, 0, 0, 0, 0]), left_grip_pressed=False, right_grip_pressed=False)
+        with patch.object(robot, "_should_send_action", return_value=False):
+            returned = robot.send_action_cartesian(values)
+        np.testing.assert_array_equal(vector(returned), 0)
+        robot._robot.servo_p_OL_v2.assert_not_called()
+        self.assertEqual([c.args for c in robot._robot.set_cartesian_servo_enabled.call_args_list],
+                         [("left_robot", False), ("right_robot", False)])
+
+    def test_nero_stationary_grip_sends_zero_heartbeat(self):
+        robot = self.nero(use_gripper=False, cartesian_protocol="v2")
+        robot._supports_servo_gate = True
+        def receipt(arm, delta, tcp):
+            return dict(protocol="nero.cartesian-target.v2", accepted=True, robot_arm=arm,
+                        reference_pose=[0]*6, target_pose=[0]*6, effective_delta=[0]*6)
+        robot._robot.servo_p_OL_v2.side_effect=receipt
+        values=dict(action(),left_grip_pressed=True,right_grip_pressed=False)
+        with patch.object(robot, "_should_send_action", return_value=True):
+            returned=robot.send_action_cartesian(values)
+        robot._robot.set_cartesian_servo_enabled.assert_called_once_with("left_robot", True)
+        self.assertEqual(robot._robot.servo_p_OL_v2.call_args.args[0], "left_robot")
+        np.testing.assert_array_equal(vector(returned),0)
 
     def test_nero_healthy_rejected_frame_is_zero_and_other_arm_continues(self):
         robot = self.nero(use_gripper=False)
@@ -283,7 +438,7 @@ class EffectiveCommandsTest(unittest.TestCase):
     def test_saved_teleop_policy_and_mix_rows_match_all_three_adapters(self):
         cases = (
             (self.franka, [0.12, 0.12, 0, 0.2, 0, 0], [0.06, 0.06, 0, 0.08, 0, 0]),
-            (self.nero, [0.0005, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0]),
+            (self.nero, [0.0005, 0, 0, 0, 0, 0], [0.0005, 0, 0, 0, 0, 0]),
             (self.flexiv, [0.03, 0.04, 0, 0.03, 0.04, 0], [0.012, 0.016, 0, 0.024, 0.032, 0]),
         )
         for factory, raw, expected in cases:

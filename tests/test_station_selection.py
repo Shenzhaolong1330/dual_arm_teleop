@@ -77,6 +77,9 @@ def test_switch_rejects_hardware_belonging_to_previous_robot(tmp_path):
 @pytest.mark.parametrize("robot_type", BODIES)
 def test_record_dry_run_validates_each_body_without_hardware(tmp_path, monkeypatch, capsys, robot_type):
     path = session(tmp_path)
+    config = yaml.safe_load(path.read_text())
+    config["record"]["run_mode"] = "run_record"
+    path.write_text(yaml.safe_dump(config))
     monkeypatch.setattr(run_record, "run_record", Mock(side_effect=AssertionError("Hardware run")))
     monkeypatch.setattr(run_record, "create_robot", Mock(side_effect=AssertionError("Robot constructed")))
     run_record.main(["--config", str(path), "--robot-type", robot_type,

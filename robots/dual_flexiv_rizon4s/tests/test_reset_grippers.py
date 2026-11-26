@@ -87,7 +87,7 @@ class ResetGripperTests(unittest.TestCase):
         for gripper in (robot._left_gripper, robot._right_gripper):
             self.assertTrue(gripper.initialized)
             self.assertEqual(len(gripper.moves), 1)
-            self.assertAlmostEqual(gripper.moves[0][0], 0.1)
+            self.assertAlmostEqual(gripper.moves[0][0], 0.0999)  # GN01 upper-bound guard
         sleep.assert_not_called()
 
     def test_gripper_at_target_returns_without_extra_settle(self):
@@ -107,6 +107,38 @@ class ResetGripperTests(unittest.TestCase):
             with self.assertRaises(TimeoutError):
                 robot._wait_grippers_width({"left": (gripper, 0.1, 0.2, 10.0)})
         self.assertEqual(gripper.moves, [])
+
+    def test_reported_tolerance_accepts_stopped_overshoot_without_waiting(self):
+        robot = FlexivDualArm(FlexivDualArmConfig(use_gripper=True))
+        gripper = FakeGripper(width=.1014)
+        gripper.settled_width_tolerance = lambda: .002
+        with patch("robots.dual_flexiv_rizon4s.flexiv_dual_arm.time.sleep") as sleep:
+            robot._wait_grippers_width({'right': (gripper,.0999,.05,5.)})
+        sleep.assert_not_called()
+        self.assertEqual(gripper.moves, [])
+
+    def test_stopped_overshoot_does_not_repeat_calibration(self):
+        robot = FlexivDualArm(FlexivDualArmConfig(use_gripper=True))
+        gripper = FakeGripper(width=.1014)
+        gripper.settled_width_tolerance = lambda: .002
+        with patch("robots.dual_flexiv_rizon4s.flexiv_dual_arm.time.sleep") as sleep:
+            self.assertEqual(robot._grippers_requiring_init({'right':gripper}),{})
+        sleep.assert_not_called()
+        self.assertFalse(gripper.initialized)
+        self.assertEqual(gripper.moves, [])
+
+    def test_reported_tolerance_does_not_accept_motion_or_large_error(self):
+        for width, moving in ((.1014,True),(.103,False)):
+            robot = FlexivDualArm(FlexivDualArmConfig(use_gripper=True, gripper_init_timeout_sec=.1))
+            gripper = FakeGripper(width=width)
+            gripper.settled_width_tolerance = lambda: .002
+            gripper.states = lambda: SimpleNamespace(width=width,is_moving=moving,force=0.)
+            clock = Clock()
+            with patch("robots.dual_flexiv_rizon4s.flexiv_dual_arm.time.monotonic",clock.monotonic), \
+                 patch("robots.dual_flexiv_rizon4s.flexiv_dual_arm.time.sleep",clock.sleep):
+                with self.assertRaises(TimeoutError):
+                    robot._wait_grippers_width({'right': (gripper,.0999,.05,5.)})
+            self.assertEqual(gripper.moves, [])
 
 
 if __name__ == "__main__":

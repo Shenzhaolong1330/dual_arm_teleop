@@ -11,6 +11,7 @@ from robots.dual_flexiv_rizon4s.flexiv_dual_arm import FlexivDualArm
 class ApertureFeedbackTests(unittest.TestCase):
     def setUp(self):
         self.gripper = Mock()
+        self.gripper.settled_width_tolerance.return_value = 0.0
         self.state = SimpleNamespace(width=0.05)
         self.gripper.states.return_value = self.state
         self.controller = GripperApertureController(
@@ -50,6 +51,14 @@ class ApertureFeedbackTests(unittest.TestCase):
         self.controller.update(0.05)
         self.gripper.Stop.assert_called_once()
         self.gripper.Grasp.assert_not_called()
+
+    def test_control_failure_cannot_be_retried_on_the_next_policy_frame(self):
+        self.gripper.Grasp.side_effect=RuntimeError("delivery failed")
+        with self.assertRaisesRegex(RuntimeError,"delivery failed"):
+            self.controller.update(.03)
+        with self.assertRaisesRegex(RuntimeError,"reconnect required"):
+            self.controller.update(.04)
+        self.assertEqual(self.gripper.Grasp.call_count,1)
 
     def test_input_loss_stops_and_resuming_restarts_from_current_width(self):
         self.controller.update(0.03)

@@ -5,6 +5,7 @@ Uses Oculus Quest for teleoperation control.
 """
 
 import logging
+import threading
 import time
 from typing import Any, Optional
 import numpy as np
@@ -48,6 +49,9 @@ class NeroDualArm(Robot):
         self.cameras = make_cameras_from_configs(config.cameras)
 
         self.config = config
+        self._camera_stop_event = threading.Event()
+        self._camera_threads: dict[str, threading.Thread] = {}
+        self._connected_cameras: dict[str, Any] = {}
         self._camera_frames = CameraFrameBuffer(config.camera_frame_timeout_sec)
         if config.cartesian_protocol not in {"v2", "legacy_rpy"}:
             raise ValueError("cartesian_protocol must be v2 or legacy_rpy")
@@ -58,6 +62,8 @@ class NeroDualArm(Robot):
                 raise ValueError("A custom Nero TCP requires the v2 protocol")
         vector6(config.expected_server_tcp_offset_rpy)
         self._last_command_receipts = {}
+        self._supports_servo_gate = False
+        self._servo_gate_enabled = {"left": False, "right": False}
         if config.observation_pose_frame not in {"base", "world"}:
             raise ValueError("observation_pose_frame must be 'base' or 'world'.")
         self._pose_transforms = {}
@@ -120,12 +126,12 @@ class NeroDualArm(Robot):
         if self.config.use_gripper:
             self.initialize_grippers()
         
-        # TODO: Connect cameras
         logger.info("\n===== [CAM] Initializing Cameras =====")
-        self._camera_frames = CameraFrameBuffer(self.config.camera_frame_timeout_sec)
-        for cam_name, cam in self.cameras.items():
-            cam.connect()
-            logger.info(f"[CAM] {cam_name} connected successfully.")
+        try:
+            self._connect_cameras()
+        except Exception:
+            self.disconnect()
+            raise
         logger.info("===== [CAM] Cameras Initialized Successfully =====\n")
         
         self.is_connected = True
@@ -145,6 +151,64 @@ class NeroDualArm(Robot):
                 if not isinstance(protocol, dict) or protocol.get("protocol") != PROTOCOL:
                     robot.close()
                     raise RuntimeError("Nero NUC requires nero.cartesian-target.v2 before recording")
+                self._supports_servo_gate = protocol.get("clutch_gate") == "explicit_hold_v1"
+                if protocol.get("controller") == "direct_pose_ik" and (
+                        protocol.get("controller_revision") != "bounded_direct_pose_ik_v19"
+                        or protocol.get("command_delivery") != "one_target_one_js_v1"
+                        or protocol.get("reference_tracking") != "accepted_command_fk_v1"
+                        or protocol.get("ik_bounds") != "original_output_box_v1"
+                        or protocol.get("partial_target") != "command_fk_receipt_v1"
+                        or not self._supports_servo_gate):
+                    robot.close()
+                    raise RuntimeError(
+                        "Nero direct IK protocol is incompatible; v19 SDK-boundary fix is required. "
+                        "Stop record, then restart "
+                        "bash ~/szl_ws/start_nero_servo.sh on the NUC."
+                    )
+                if protocol.get("controller") == "differential_servo" and not self._supports_servo_gate:
+                    robot.close()
+                    raise RuntimeError("Update the NUC servo: explicit Grip hold gate is required")
+                if (protocol.get("controller") == "differential_servo"
+                        and protocol.get("redundancy_control") != "projected_clutch_posture_v1"):
+                    robot.close()
+                    raise RuntimeError(
+                        "NUC is still running an old servo without projected posture control. "
+                        "Stop the old Server, then run bash ~/szl_ws/start_nero_servo.sh on the NUC; "
+                        "expected revision projected_posture_v9 or compatible redundancy_control."
+                    )
+                if (protocol.get("controller") == "differential_servo" and (
+                        protocol.get("grip_reengage") != "brake_then_reanchor_v1"
+                        or protocol.get("stationary_redundancy") != "zero_posture_drive_bounded_braking_v1")):
+                    robot.close()
+                    raise RuntimeError(
+                        "NUC Server has not loaded the stationary IK / fast Grip fix (v13). "
+                        "With record stopped and the workspace clear, stop the old Server "
+                        "then run bash ~/szl_ws/start_nero_servo.sh on the NUC. "
+                        "Copying the file alone does not update a running Server."
+                    )
+                if (protocol.get("controller") == "differential_servo"
+                        and (protocol.get("same_grip_target") != "preserve_bounded_goal_v1"
+                             or protocol.get("posture_drive") != "task_velocity_capped_v1")):
+                    robot.close()
+                    raise RuntimeError(
+                        "NUC Server has not loaded the incremental hold fix (v14). "
+                        "Stop the old Server with record stopped, then run "
+                        "bash ~/szl_ws/start_nero_servo.sh on the NUC."
+                    )
+                if (protocol.get("controller") == "differential_servo" and (
+                        protocol.get("reference_tracking") != "internal_joint_reference_v1"
+                        or protocol.get("reference_velocity") != "finite_input_horizon_v1"
+                        or protocol.get("measured_feedback") is not False)):
+                    robot.close()
+                    raise RuntimeError(
+                        "NUC Server has not loaded the reference tracking fix (v15). "
+                        "With record stopped and the workspace clear, restart "
+                        "bash ~/szl_ws/start_nero_servo.sh on the NUC. "
+                        "Copying the file alone does not update a running Server."
+                    )
+                logger.info("[NERO] controller=%s revision=%s clutch_gate=%s",
+                            protocol.get("controller", "legacy"), protocol.get("controller_revision"),
+                            protocol.get("clutch_gate"))
                 config_offset = vector6(self.config.expected_server_tcp_offset_rpy)
                 if not np.allclose(vector6(protocol.get("tcp_offset_rpy")), config_offset, atol=1e-9, rtol=0):
                     robot.close()
@@ -209,6 +273,7 @@ class NeroDualArm(Robot):
             raise DeviceNotConnectedError(f"{self.name} is not connected.")
         
         logger.info("[ROBOT] Resetting dual-arm system...")
+        self._servo_gate_enabled = {"left": False, "right": False}
         self._robot.robot_go_home()
         
         if self.config.use_gripper:
@@ -324,7 +389,11 @@ class NeroDualArm(Robot):
         last_width = getattr(self, f"_{arm_side}_gripper_target_width", None)
 
         # Skip redundant command writes to reduce RPC blocking and gripper bus load.
-        if last_width is not None and abs(width - last_width) < self.config.gripper_command_epsilon:
+        # Always deliver an exact endpoint after a nearby analog target. A
+        # 0.5 mm deadband must not swallow the final fully-closed command.
+        endpoint = width in (self.config.gripper_min_width, self.config.gripper_max_open)
+        if (last_width is not None and abs(width - last_width) < self.config.gripper_command_epsilon
+                and not (endpoint and width != last_width)):
             return float(last_width)
         
         try:
@@ -392,12 +461,24 @@ class NeroDualArm(Robot):
         if any(not np.all(np.isfinite(delta)) for delta in deltas.values()):
             raise ValueError("Nero Cartesian actions must be finite")
         effective = {f"{side}_delta_ee_pose.{axis}": 0.0 for side in deltas for axis in AXES}
+        if self._supports_servo_gate and not self.config.debug:
+            for side in ("left", "right"):
+                # Teleop carries authoritative Grip flags through the default
+                # processors. Policy actions omit them and use their own stream.
+                enabled = bool(action.get(f"{side}_grip_pressed", True))
+                if enabled != self._servo_gate_enabled[side]:
+                    self._robot.set_cartesian_servo_enabled(f"{side}_robot", enabled)
+                    self._servo_gate_enabled[side] = enabled
         if self.config.debug or not self._should_send_action():
             return effective
         for side, public_delta in deltas.items():
+            if self._supports_servo_gate and not self._servo_gate_enabled[side]:
+                continue
             transform = self._pose_transforms.get(side)
             base_delta = transform.delta_to_base(public_delta) if transform is not None else public_delta
-            if np.linalg.norm(base_delta) < 0.001:
+            # Metres and radians must not share a 1e-3 deadband: it discards
+            # slow hand motion (e.g. 0.3 mm/frame) rather than smoothing it.
+            if not self._supports_servo_gate and np.max(np.abs(base_delta)) < 1e-10:
                 continue
             if self.config.cartesian_protocol == "v2":
                 receipt = self._robot.servo_p_OL_v2(
@@ -442,11 +523,13 @@ class NeroDualArm(Robot):
         self._cartesian_rejections[side] += 1
         count = self._cartesian_rejections[side]
         if count == 1 or count % 100 == 0:
+            receipt = self._last_command_receipts.get(side, {})
+            reason = receipt.get("rejection_reason", "legacy_unknown")
             logger.warning(
                 "[NERO] Skipped %s Cartesian frame: server rejected target "
-                "(IK/workspace/cooldown); arm is normal and enabled. "
+                "(reason=%s); arm is normal and enabled. "
                 "Rejected delta discarded; consecutive rejected frames=%d.",
-                side, count,
+                side, reason, count,
             )
 
 
@@ -513,7 +596,7 @@ class NeroDualArm(Robot):
                     raise RuntimeError(f"{side} gripper feedback unavailable") from exc
                 obs_dict[f"{side}_gripper_width"] = float(width)
 
-        obs_dict.update(self._camera_frames.capture(self.cameras))
+        obs_dict.update(self._snapshot_camera_frames())
         
         self._prev_observation = obs_dict
         # t_total_end = time.perf_counter()
@@ -524,19 +607,94 @@ class NeroDualArm(Robot):
         if self.cameras:
             self._camera_frames.check(self.cameras)
 
-    def disconnect(self) -> None:
+    def _connect_cameras(self) -> None:
+        if self._camera_threads or self._connected_cameras:
+            raise RuntimeError("Stop the existing Nero camera connection before reconnecting")
+        self._camera_stop_event = threading.Event()
+        self._camera_frames = CameraFrameBuffer(self.config.camera_frame_timeout_sec)
+        stop_event, frames = self._camera_stop_event, self._camera_frames
+        try:
+            for name, camera in self.cameras.items():
+                self._connected_cameras[name] = camera
+                camera.connect()
+                logger.info("[CAM] %s connected successfully.", name)
+            for name, camera in self._connected_cameras.items():
+                thread = threading.Thread(
+                    target=self._camera_read_loop,
+                    args=(name, camera, stop_event, frames),
+                    name=f"nero_cam_{name}",
+                    daemon=True,
+                )
+                self._camera_threads[name] = thread
+                thread.start()
+        except Exception:
+            self._stop_cameras()
+            raise
+
+    def _camera_read_loop(
+        self, name: str, camera: Any,
+        stop_event: threading.Event, frames: CameraFrameBuffer,
+    ) -> None:
+        # Bind the session when the thread is created. A delayed SDK read from
+        # an old connection must never publish/fail a newly connected buffer.
+        while not stop_event.is_set():
+            try:
+                frame = camera.read()
+                if stop_event.is_set():
+                    break
+                frames.publish(name, frame)
+                frames.check([name])
+            except Exception as exc:  # noqa: BLE001
+                if not stop_event.is_set():
+                    frames.fail(name, exc)
+                    logger.error("[CAM] %s read failed; recording must stop: %s", name, exc)
+                break
+            stop_event.wait(timeout=0.001)
+
+    def _snapshot_camera_frames(self) -> dict[str, Any]:
+        if self._camera_threads:
+            return self._camera_frames.take(self.cameras)
+        # Preserve support for injected cameras without opening a connection.
+        # A failed reader remains in _camera_threads, so it cannot hide its
+        # latched fault by switching to this synchronous path.
+        return self._camera_frames.capture(self.cameras)
+
+    def _stop_cameras(self) -> None:
+        self._camera_stop_event.set()
         self._camera_frames.close()
-        if not self.is_connected:
-            return
+        # Disconnect first to release any SDK read waiting for the next frame.
+        connected = self._connected_cameras
+        self._connected_cameras = {}
+        for name, camera in connected.items():
+            try:
+                camera.disconnect()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("[CAM] %s disconnect failed: %s", name, exc)
+        for name, thread in self._camera_threads.items():
+            if thread.ident is not None:
+                thread.join(timeout=1.0)
+            if thread.is_alive():
+                logger.warning("[CAM] %s thread did not stop cleanly", name)
+        self._camera_threads.clear()
+
+    def disconnect(self) -> None:
+        self._camera_stop_event.set()
+        self._camera_frames.close()
+        if self._supports_servo_gate and self._robot is not None:
+            for side in ("left", "right"):
+                try:
+                    self._robot.set_cartesian_servo_enabled(f"{side}_robot", False)
+                except Exception as exc:
+                    logger.warning("[NERO] Failed to release %s servo gate: %s", side, exc)
+            self._servo_gate_enabled = {"left": False, "right": False}
         
-        # TODO: Disconnect cameras
-        for cam in self.cameras.values():
-            cam.disconnect()
-        
-        if self._robot is not None:
-            self._robot.close()
-        
-        self.is_connected = False
+        self._stop_cameras()
+        try:
+            if self._robot is not None:
+                self._robot.close()
+        finally:
+            self._robot = None
+            self.is_connected = False
         logger.info(f"[INFO] ===== {self.name} disconnected =====")
     
     def calibrate(self) -> None:

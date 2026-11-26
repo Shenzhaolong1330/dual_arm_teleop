@@ -28,11 +28,13 @@ from robots.dual_arm_schema import (
 )
 from .config_flexiv import FlexivDualArmConfig
 from .gripper_aperture import GripperApertureController
+from .gripper_transport import GuardedGripper, command_width_limits
 from .pose_frames import BaseToWorldTransform
 
 logger = logging.getLogger(__name__)
 
 GRIPPER_WAIT_TOLERANCE_FLOOR = 0.001
+GRIPPER_FULL_CLOSE_THRESHOLD_M = 0.03
 
 
 def _as_np(values: Any, length: int) -> np.ndarray:
@@ -150,6 +152,7 @@ class FlexivDualArm(Robot):
         self._right_robot = None
         self._left_gripper = None
         self._right_gripper = None
+        self._gripper_clip_warn_counts = {"left": 0, "right": 0}
         self._left_tool = None
         self._right_tool = None
         self._left_robot_lock = threading.Lock()
@@ -372,7 +375,12 @@ class FlexivDualArm(Robot):
             )
 
         logger.info("[FLEXIV] Enabling %s gripper: %s", side, gripper_name)
-        gripper = self._flexivrdk.Gripper(robot)
+        robot_lock = self._left_robot_lock if side == "left" else self._right_robot_lock
+        gripper = GuardedGripper(
+            self._flexivrdk.Gripper(robot), self._flexivrdk.Device(robot),
+            gripper_name, robot_lock, robot,
+            minimum=self.config.gripper_min_width, maximum=self.config.gripper_max_open, side=side,
+        )
         gripper.Enable(gripper_name)
 
         tool = None
@@ -464,7 +472,7 @@ class FlexivDualArm(Robot):
         Delivery failures propagate; only a delivered move that fails to reach
         its target falls back to Init (as on an uncalibrated GN01 after power-on).
         """
-        tolerance = max(GRIPPER_WAIT_TOLERANCE_FLOOR, self.config.gripper_command_epsilon)
+        tolerances = {side: self._gripper_arrival_tolerance(g) for side, g in grippers.items()}
         pending: dict[str, tuple[Any, float]] = {}
         calls: list[tuple[str, Any]] = []
         for side, gripper in grippers.items():
@@ -472,7 +480,7 @@ class FlexivDualArm(Robot):
                 side, gripper, self.config.gripper_max_open,
             )
             width, moving, _ = self._read_gripper_state(gripper)
-            if width is not None and abs(width - target) <= tolerance and moving is False:
+            if width is not None and abs(width - target) <= tolerances[side] and moving is False:
                 self._set_cached_gripper_width(side, width)
                 logger.info("[FLEXIV] %s gripper already open; skip redundant Init", side)
                 continue
@@ -484,7 +492,7 @@ class FlexivDualArm(Robot):
         while pending:
             for side, (gripper, target) in list(pending.items()):
                 width, moving, _ = self._read_gripper_state(gripper)
-                if width is not None and abs(width - target) <= tolerance and moving is False:
+                if width is not None and abs(width - target) <= tolerances[side] and moving is False:
                     self._set_cached_gripper_width(side, width)
                     logger.info("[FLEXIV] %s gripper opened normally; skip redundant Init", side)
                     del pending[side]
@@ -735,12 +743,17 @@ class FlexivDualArm(Robot):
         *,
         target_velocities: tuple[list[float], list[float]] | None = None,
     ) -> None:
+        for side, robot in (("left", self._left_robot), ("right", self._right_robot)):
+            if robot.fault() is True:
+                raise RuntimeError(f"{side} Flexiv arm faulted; dual-arm Cartesian stream stopped")
         zero_cartesian = [0.0] * 6
         left_velocity, right_velocity = target_velocities or (zero_cartesian, zero_cartesian)
         motion_limits = self.config.rdk_cartesian_limits
 
         def send_left() -> None:
             with self._left_robot_lock:
+                if self._left_robot.fault() is True:
+                    raise RuntimeError("left Flexiv arm faulted; Cartesian stream stopped")
                 self._left_robot.SendCartesianMotionForce(
                     target_left.tolist(),
                     zero_cartesian,
@@ -750,6 +763,8 @@ class FlexivDualArm(Robot):
 
         def send_right() -> None:
             with self._right_robot_lock:
+                if self._right_robot.fault() is True:
+                    raise RuntimeError("right Flexiv arm faulted; Cartesian stream stopped")
                 self._right_robot.SendCartesianMotionForce(
                     target_right.tolist(),
                     zero_cartesian,
@@ -1088,7 +1103,17 @@ class FlexivDualArm(Robot):
     def _gripper_width_from_action(self, action: dict[str, Any], side: str) -> float | None:
         width = action.get(f"{side}_gripper_width")
         if width is not None:
-            return self._clip_gripper_width(float(width))
+            requested = finite_gripper_value(width)
+            clipped = self._clip_gripper_width(requested)
+            if abs(requested-clipped) > 1e-6:
+                self._gripper_clip_warn_counts[side] += 1
+                count = self._gripper_clip_warn_counts[side]
+                if count <= 3 or count % 100 == 0:
+                    logger.warning(
+                        "[FLEXIV] %s gripper action width %.6f m clipped to configured %.6f m "
+                        "before hardware bounds (count=%d)", side, requested, clipped, count,
+                    )
+            return clipped
 
         # Legacy normalized aliases are still accepted for manual compatibility,
         # but never emitted by the public X-embodiment schema.
@@ -1154,12 +1179,12 @@ class FlexivDualArm(Robot):
 
         pending: dict[str, tuple[Any, float, float, float]] = {}
         move_calls: list[tuple[str, Any]] = []
-        tolerance = max(0.0, float(self.config.gripper_command_epsilon))
 
         for current_side in sides:
             gripper = self._left_gripper if current_side == "left" else self._right_gripper
             if gripper is None:
                 continue
+            tolerance = self._gripper_arrival_tolerance(gripper)
 
             command = self._gripper_command_from_width(width_m)
             if current_side == "left":
@@ -1256,12 +1281,15 @@ class FlexivDualArm(Robot):
         gripper: Any,
         width: float,
     ) -> tuple[float, float, float] | None:
-        min_width, _ = self._gripper_width_limits()
-        requested_width = max(min_width, float(width))
+        requested_width = finite_gripper_value(width)
+        # Apply to policy, teleop and manual width goals before hardware limits.
+        if requested_width < GRIPPER_FULL_CLOSE_THRESHOLD_M:
+            requested_width = 0.0
         target_width = requested_width
         try:
             params = self._get_gripper_params(side, gripper)
-            target_width = float(np.clip(target_width, params["min_width"], params["max_width"]))
+            low, high = self._gripper_command_width_limits(side, params)
+            target_width = float(np.clip(target_width, low, high))
             requested_velocity = float(self.config.gripper_speed)
             velocity = float(np.clip(requested_velocity, params["min_vel"], params["max_vel"]))
             force_limit = float(np.clip(self.config.gripper_force, params["min_force"], params["max_force"]))
@@ -1287,6 +1315,12 @@ class FlexivDualArm(Robot):
         except Exception as exc:  # noqa: BLE001
             raise RuntimeError(f"{side} gripper hardware limits unavailable") from exc
         return target_width, velocity, force_limit
+
+    def _gripper_command_width_limits(self, side: str, params: dict[str, float]) -> tuple[float, float]:
+        return command_width_limits(
+            params, self.config.gripper_min_width, self.config.gripper_max_open,
+            gn01=getattr(self.config, f"{side}_gripper_name") == "Flexiv-GN01",
+        )
 
     def _close_gripper_feedback(self) -> None:
         with self._gripper_feedback_lock:
@@ -1326,8 +1360,8 @@ class FlexivDualArm(Robot):
                         raise ValueError("GN01 feedback requires signed direct-force support")
                     controller = GripperApertureController(
                         gripper,
-                        min_width=max(self.config.gripper_min_width, params["min_width"]),
-                        max_width=min(self.config.gripper_max_open, params["max_width"]),
+                        min_width=self._gripper_command_width_limits(side, params)[0],
+                        max_width=self._gripper_command_width_limits(side, params)[1],
                         speed=velocity, force_limit=force_limit,
                         free_force_limit=free_force,
                         timeout=self.config.gripper_feedback_timeout_sec,
@@ -1454,24 +1488,27 @@ class FlexivDualArm(Robot):
             f"gripper init did not settle within {timeout_sec:.1f}s: {pending_desc}"
         )
 
+    def _gripper_arrival_tolerance(self, gripper: Any) -> float:
+        device_tolerance = getattr(gripper, "settled_width_tolerance", None)
+        return max(GRIPPER_WAIT_TOLERANCE_FLOOR, float(self.config.gripper_command_epsilon),
+                   float(device_tolerance()) if callable(device_tolerance) else 0.0)
+
     def _wait_grippers_width(
         self,
         targets: dict[str, tuple[Any, float, float, float]],
     ) -> None:
         timeout_sec = max(0.0, float(self.config.gripper_init_timeout_sec))
-        tolerance = max(
-            GRIPPER_WAIT_TOLERANCE_FLOOR,
-            float(self.config.gripper_command_epsilon),
-        )
+        tolerances = {side: self._gripper_arrival_tolerance(g)
+                      for side, (g, *_rest) in targets.items()}
         deadline = None if timeout_sec <= 0.0 else time.monotonic() + timeout_sec
         last_widths: dict[str, float | None] = {side: None for side in targets}
         reached: set[str] = set()
 
         logger.info(
-            "[FLEXIV] Waiting for gripper home sides=%s timeout=%.1fs tolerance=%.4f",
+            "[FLEXIV] Waiting for gripper home sides=%s timeout=%.1fs tolerances=%s",
             ",".join(targets),
             timeout_sec,
-            tolerance,
+            tolerances,
         )
         while len(reached) < len(targets):
             now = time.monotonic()
@@ -1482,7 +1519,7 @@ class FlexivDualArm(Robot):
                 width, is_moving, _force = self._read_gripper_state(gripper)
                 if width is not None:
                     last_widths[side] = width
-                    if abs(width - target_width) <= tolerance and is_moving is False:
+                    if abs(width - target_width) <= tolerances[side] and is_moving is False:
                         logger.info(
                             "[FLEXIV] %s gripper reached width=%.4f target=%.4f",
                             side,

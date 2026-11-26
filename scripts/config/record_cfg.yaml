@@ -1,14 +1,14 @@
 # 统一选择机器人：只修改这里，下面 record / replay 通过 *robot_type 引用。
 # Supported: dobot_dual_arm, franka_dual_arm, nero_dual_arm, arx_dual_arm, flexiv_dual_arm, franka.
 # 工作站默认本体可由 station.local.yaml 覆盖，也可使用 --robot-type。
-robot_type: &robot_type "nero_dual_arm"
-# robot_type: &robot_type "flexiv_dual_arm"
+# robot_type: &robot_type "nero_dual_arm"
+robot_type: &robot_type "flexiv_dual_arm"
 # robot_type: &robot_type "franka_dual_arm"
 
 record:
   robot_type: *robot_type
   # Quest: A = 保存当前 episode -> reset -> 自动下一段；B = 丢弃当前段 -> reset -> 自动重录。
-  repo_id: &repo_id "{robot_type}/X_embodiment_cup" # 自动使用顶部 robot_type；也可填写固定 repo_id
+  repo_id: &repo_id "{robot_type}/X_embodiment_snack" # 自动使用顶部 robot_type；也可填写固定 repo_id
   # repo_id: &repo_id "franka_dual_arm/insert_tube_rack_hard" # dataset repo name on HuggingFace
   # Suggested format: <robot_task<num>_step<num>>/<description>, e.g. nero_task3_step1/2mL_empty
 
@@ -35,8 +35,9 @@ record:
     # For ACT:
     type: "act"
     config_path: scripts/config/policies/act_reason_config.yaml
-    pretrained_path: "/home/deepcybo/agent_ws/Le-nero/dual_arm_teleop/outputs/train/franka_dual_arm/xe_act_snack/checkpoints/last/pretrained_model"
-
+    pretrained_path: "/home/ziang/szl_ws/Le-nero/dual_arm_data_collection/dual_arm_teleop/outputs/train/flexiv_dual_arm/xe_act_cup_30eps/checkpoints/last/pretrained_model"
+    # pretrained_path: "/home/ziang/szl_ws/Le-nero/dual_arm_data_collection/dual_arm_teleop/outputs/train/nero_dual_arm/xe_act_zip/checkpoints/last/pretrained_model"
+    # pretrained_path: "/home/ziang/szl_ws/Le-nero/dual_arm_data_collection/dual_arm_teleop/outputs/train/nero_dual_arm/xe_act_snack/checkpoints/015000/pretrained_model"
     # For diffusion:
     # type: "diffusion"
     # config_path: scripts/config/policies/diffusion_reason_config.yaml
@@ -54,7 +55,9 @@ record:
     # Policy hyperparameters live in scripts/config/policies/*_reason_config.yaml.
 
   task:
-    description: "use left arm to stack the cup" # task description
+    description: "use both arms to pick up the snack and drop it into the black bag" # task description
+    # description: "use both arms to zip the black bag" 
+    # description: "use the left arm to stack the cups" 
     num_episodes: 30 # number of episodes to record
     display: true # whether to display data during recording
     resume: false # whether to resume from an existing dataset
@@ -74,12 +77,12 @@ record:
     push_to_hub: false # whether to push the dataset to your HuggingFace repo after recording
 
 replay:
-  dataset_name: "flexiv_dual_arm/X_embodiment_zip_20261106_v01"
-  episode_idx: 28 # episode index to replay
+  dataset_name: "nero_dual_arm/X_embodiment_snack_exp_20261112_v02"
+  episode_idx: 0 # episode index to replay
   reset_on_finish: true # replay结束后回home
   disconnect_on_finish: false # 默认不断开，避免触发server stop/e-stop
   robot_type: *robot_type
 
 visualize:
-  dataset_name: "flexiv_dual_arm/X_embodiment_zip_20261106_v01"
-  episode_index: 28 # episode index to visualize
+  dataset_name: "nero_dual_arm/X_embodiment_snack_20261112_v01"
+  episode_index: 0 # episode index to visualize

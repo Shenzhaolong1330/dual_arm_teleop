@@ -13,7 +13,7 @@ train:
       fail_if_cuda_unavailable: false
 
   dataset:
-    repo_id: "flexiv_dual_arm/X_embodiment_zip_20261106_v01" # HuggingFace dataset repo_id, format "username/dataset_name"
+    repo_id: "nero_dual_arm/X_embodiment_snack_20261112_v01" # HuggingFace dataset repo_id, format "username/dataset_name"
     # repo_id: "nero_task3_step1/2mL_empty_right_merged_20260521_E249"
     # null resolves to HF_LEROBOT_HOME / repo_id, matching the recording environment.
     root: null
@@ -38,9 +38,9 @@ train:
     # config_path: scripts/config/policies/diffusion_train_config.yaml
 
     # Policy hyperparameters live in scripts/config/policies/*_train_config.yaml.
-  output_dir: "/home/ziang/szl_ws/Le-nero/dual_arm_data_collection/dual_arm_teleop/outputs/train/flexiv_dual_arm/xe_act_zip"
+  output_dir: "/home/ziang/szl_ws/Le-nero/dual_arm_data_collection/dual_arm_teleop/outputs/train/nero_dual_arm/xe_act_snack"
   # output_dir: "/home/geist/wbcd_workspace/lerobot/dual_arm_data_collection/lerobot_dual_arm_teleop/outputs/train/task3_step1/2mL_empty_right/dp_20260523_E249_Crop224"
-  job_name: "xe_act_zip_fx"
+  job_name: "xe_act_snack_fx"
   # job_name: "2mL_empty_right_dp_20260523_E249_Crop224"
 
   resume: false

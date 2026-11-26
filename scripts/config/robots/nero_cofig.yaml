@@ -4,7 +4,27 @@ teleop:
   control_mode: "oculus" # teleoperation control mode (only "oculus" supported)
   dual_arm: true # dual-arm mode
   oculus_config:
-    processing_profile: cross_embodiment_v1
+    # Nero-only low-latency response (operator selected 2026-11-08).
+    # Metadata records "custom" and the actual parameters, rather than v1.
+    processing_profile: null
+    # Keep the v1 parameters explicit: the custom RecordConfig fallback uses
+    # older EMA/no-deadband defaults. Only min_cutoff differs from v1.
+    left_pose_scaler: [1.0, 1.0]
+    right_pose_scaler: [1.0, 1.0]
+    action_smoothing_method: one_euro
+    action_smoothing_alpha: 0.25
+    action_smoothing_freq: 30.0
+    action_smoothing_min_cutoff: 6.0 # Hz; Nero-only, paired with Server idle joint hold
+    action_smoothing_beta: 0.25
+    action_smoothing_d_cutoff: 1.0
+    action_missing_hold_frames: 2
+    action_missing_decay: 0.5
+    action_deadband_translation: 0.0002
+    action_deadband_rotation: 0.003
+    action_spike_translation: 0.05
+    action_spike_rotation: 0.35 # rad/frame; preserve normal 6-10 degree wrist turns (Nero only)
+    gripper_trigger_deadzone: 0.02
+    gripper_trigger_gamma: 1.0
     # ip: "192.168.110.43" # Oculus Quest IP address
     # ip: "192.168.110.16" # Oculus Quest IP address
     ip: null
@@ -38,6 +58,15 @@ robot:
       official_urdf: https://github.com/agilexrobotics/pika_ros/blob/1ec77880011af608f7f6af8d3c0e7c163b300984/src/pika_gripper_description/urdf/pika_gripper_description.urdf
       official_user_manual: https://cdn.shopify.com/s/files/1/0551/0630/6141/files/Pika_Product_User_Manual_beta_EN_ROS1.pdf?v=1792488910
       nominal_max_aperture_m: 0.095
+      gripper_aperture_calibration:
+        date: "2026-11-08"
+        procedure: drivers disabled; operator manually closed both jaws; one CAN zero write per side
+        physical_closure_verified_by_operator: true
+        zero_ack_received: false
+        verification: full open-close test and operator confirmation; power-cycle persistence not tested
+        measured_open_width_m: {left: 0.094804, right: 0.094781}
+        measured_closed_width_m: {left: 0.000097, right: 0.000085}
+        audit: nero-gripper-20261108/zero-calibration-continuation.json
       official_nero_flange_model: https://github.com/agilexrobotics/agx_arm_urdf/blob/680fa925cd00db7e2628563d2edc5540963045de/nero/urdf/nero_with_flange_description.xacro
       link7_to_mounting_frame_xyz_m: [0.031, 0.0, -0.0235]
       link7_to_mounting_frame_rpy_rad: [-1.5708, 0.0, -1.5708]

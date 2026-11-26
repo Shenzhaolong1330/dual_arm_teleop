@@ -6,8 +6,11 @@ use one Move to retain the configured grasp force and speed. Public goals remain
 apertures in metres, accepted only after the corresponding SDK call succeeds.
 """
 import math
+import logging
 import threading
 import time
+
+logger = logging.getLogger(__name__)
 
 
 class GripperApertureController:
@@ -44,7 +47,7 @@ class GripperApertureController:
             if self._closed:
                 raise RuntimeError("Gripper aperture controller is closed")
             if self._error is not None:
-                raise RuntimeError("Gripper watchdog failed to stop") from self._error
+                raise RuntimeError("Gripper watchdog/control failed; reconnect required") from self._error
             if not math.isfinite(target) or not self.min_width <= target <= self.max_width:
                 raise ValueError("Gripper aperture target outside configured limits")
             now = time.monotonic()
@@ -87,9 +90,12 @@ class GripperApertureController:
                 self._last_time = time.monotonic()
                 self._deadline = self._last_time + self.timeout
                 return target
-            except BaseException:
+            except BaseException as exc:
+                self._error = exc
                 try:
                     self.gripper.Stop()
+                except Exception:
+                    logger.exception("GN01 best-effort stop failed after aperture control error")
                 finally:
                     self._clear()
                 raise

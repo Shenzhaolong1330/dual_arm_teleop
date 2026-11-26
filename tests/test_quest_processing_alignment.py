@@ -76,8 +76,38 @@ def controller_frame_vectors(action, config):
     return result
 
 
+def canonical_teleop_config(path):
+    """Test the common profile explicitly, including on Nero's installation."""
+    config = record_config(path).create_teleop_config()
+    config.processing_profile = CROSS_EMBODIMENT_PROFILE
+    for key, value in processing_profile_parameters().items():
+        setattr(config, key, value)
+    return config
+
+
 class QuestProcessingAlignmentTest(unittest.TestCase):
-    def test_all_config_entries_share_profile_and_preserve_installations(self):
+    def test_nero_normal_wrist_turn_keeps_translation_while_large_tracking_jump_still_stops(self):
+        path = 'scripts/config/robots/nero_cofig.yaml'
+        custom = record_config(path).create_teleop_config()
+        common = canonical_teleop_config(path)
+        for config, should_pass in ((custom, True), (common, False)):
+            teleop, reader = connect(config)
+            try:
+                teleop.get_action()
+                reader.advance(np.array([.005, 0, 0, 0, 0, .16]), np.zeros(6))
+                output = controller_frame_vectors(teleop.get_action(), config)['left']
+                if should_pass:
+                    self.assertGreater(np.linalg.norm(output[:3]), 0.)
+                    self.assertGreater(np.linalg.norm(output[3:]), 0.)
+                else:
+                    np.testing.assert_array_equal(output, np.zeros(6))
+                reader.advance(np.array([.005, 0, 0, 0, 0, .6]), np.zeros(6))
+                output = controller_frame_vectors(teleop.get_action(), config)['left']
+                np.testing.assert_array_equal(output, np.zeros(6))
+            finally:
+                teleop.disconnect()
+
+    def test_configured_response_profiles_preserve_installations(self):
         expected = processing_profile_parameters()
         for path, baseline in INSTALLATIONS.items():
             with self.subTest(path=path):
@@ -87,9 +117,17 @@ class QuestProcessingAlignmentTest(unittest.TestCase):
                 for key, value in baseline["installation"].items():
                     self.assertEqual(raw["robot"][key], value)
                 cfg = record_config(path).create_teleop_config()
-                self.assertEqual(cfg.processing_profile, CROSS_EMBODIMENT_PROFILE)
-                self.assertEqual(cfg.processing_metadata()["parameters"], expected)
-                self.assertTrue(set(PROCESSING_PARAMETER_KEYS).isdisjoint(raw["teleop"]["oculus_config"]))
+                if "nero_cofig" in path:
+                    self.assertIsNone(cfg.processing_profile)
+                    self.assertEqual(cfg.processing_metadata()["profile"], "custom")
+                    self.assertEqual(cfg.processing_metadata()["parameters"],
+                                     {**expected, "action_smoothing_min_cutoff": 6.0, "action_spike_rotation": 0.35})
+                    self.assertEqual(set(PROCESSING_PARAMETER_KEYS).intersection(raw["teleop"]["oculus_config"]),
+                                     set(PROCESSING_PARAMETER_KEYS))
+                else:
+                    self.assertEqual(cfg.processing_profile, CROSS_EMBODIMENT_PROFILE)
+                    self.assertEqual(cfg.processing_metadata()["parameters"], expected)
+                    self.assertTrue(set(PROCESSING_PARAMETER_KEYS).isdisjoint(raw["teleop"]["oculus_config"]))
 
     def test_flexiv_controller_presets_are_shared_by_teleop_and_policy(self):
         hardware_path = ROOT / "scripts/config/robots/flexiv_config.yaml"
@@ -173,11 +211,11 @@ class QuestProcessingAlignmentTest(unittest.TestCase):
     def test_named_profile_rejects_local_drift_and_unknown_versions(self):
         base = yaml.safe_load((ROOT / "scripts/config/record_cfg.yaml").read_text())["record"]
         base["run_mode"] = "run_record"
+        base["robot_type"] = "flexiv_dual_arm"
         for key, value in (("left_pose_scaler", [0.5, 1]), ("action_smoothing_method", "ema"),
                            ("action_deadband_rotation", 0), ("gripper_trigger_gamma", 0.7),
                            ("processing_profile", "typo_v1")):
             raw = deepcopy(base)
-            raw["robot_type"] = "nero_dual_arm"
             raw["teleop"] = {"oculus_config": {key: value}}
             with self.subTest(key=key), self.assertRaises(ValueError):
                 RecordConfig(raw)
@@ -193,10 +231,10 @@ class QuestProcessingAlignmentTest(unittest.TestCase):
         self.assertEqual(custom.processing_metadata()["profile"], "custom")
         self.assertEqual(custom.action_smoothing_method, "ema")
 
-    def test_identical_motion_streams_have_identical_response_after_removing_geometry(self):
+    def test_named_profile_motion_streams_match_after_removing_geometry(self):
         traces = []
         for path in INSTALLATIONS:
-            cfg = record_config(path).create_teleop_config()
+            cfg = canonical_teleop_config(path)
             teleop, reader = connect(cfg)
             try:
                 samples = [teleop.get_action()]
@@ -233,10 +271,10 @@ class QuestProcessingAlignmentTest(unittest.TestCase):
                 for side in ("left", "right"):
                     np.testing.assert_array_equal(trace[i][side], 0)
 
-    def test_deadband_and_rotation_spike_are_identical_from_a_fresh_reference(self):
+    def test_common_profile_deadband_and_rotation_spike_are_identical_from_a_fresh_reference(self):
         for path in INSTALLATIONS:
             for delta in ([0.00001] * 6, [0, 0, 0, 0.2, 0, 0]):
-                cfg = record_config(path).create_teleop_config()
+                cfg = canonical_teleop_config(path)
                 teleop, reader = connect(cfg)
                 try:
                     teleop.get_action()
@@ -271,19 +309,45 @@ class QuestProcessingAlignmentTest(unittest.TestCase):
     def test_processing_metadata_allows_other_installations_but_detects_response_drift(self):
         features = {"action": {"names": ["left_delta_ee_pose.x", "left_gripper_width", "right_gripper_width"]}}
         entries = [recording_semantics(features, teleop_config=record_config(path).create_teleop_config()) for path in INSTALLATIONS]
+        reference = next(meta for meta in entries if meta["quest_processing"]["profile"] == CROSS_EMBODIMENT_PROFILE)
         for meta in entries:
             validate_recording_semantics(meta, features, meta)
-            validate_merge_semantics(entries[0], meta)
-        changed = deepcopy(entries[0])
+            if meta["quest_processing"]["profile"] != reference["quest_processing"]["profile"]:
+                with self.assertRaisesRegex(ValueError, "quest_processing"):
+                    validate_merge_semantics(reference, meta)
+            else:
+                validate_merge_semantics(reference, meta)
+        changed = deepcopy(reference)
         changed["quest_processing"]["parameters"]["gripper_trigger_gamma"] = 0.7
         with self.assertRaisesRegex(ValueError, "quest_processing"):
-            validate_merge_semantics(entries[0], changed)
+            validate_merge_semantics(reference, changed)
         with self.assertRaisesRegex(ValueError, "quest_processing"):
-            validate_recording_semantics(entries[0], features, changed)
-        old = deepcopy(entries[0])
+            validate_recording_semantics(reference, features, changed)
+        old = deepcopy(reference)
         del old["quest_processing"]
         with self.assertRaisesRegex(ValueError, "quest_processing"):
-            validate_merge_semantics(entries[0], old)
+            validate_merge_semantics(reference, old)
+
+    def test_nero_low_latency_config_reaches_motion_speed_earlier(self):
+        path = next(path for path in INSTALLATIONS if "nero_cofig" in path)
+        response_frames = []
+        for cfg in (record_config(path).create_teleop_config(), canonical_teleop_config(path)):
+            teleop, reader = connect(cfg)
+            reached = None
+            try:
+                teleop.get_action()
+                for frame in range(1, 31):
+                    delta = np.array([.001, 0, 0, 0, 0, 0])
+                    reader.advance(delta, delta)
+                    output = controller_frame_vectors(teleop.get_action(), cfg)
+                    if reached is None and output["left"][0] >= .0009:
+                        reached = frame
+            finally:
+                teleop.disconnect()
+            self.assertIsNotNone(reached)
+            response_frames.append(reached)
+        self.assertLessEqual(response_frames[0], 3)
+        self.assertGreaterEqual(response_frames[1], 12)
 
 
 if __name__ == "__main__":

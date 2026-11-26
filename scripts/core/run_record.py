@@ -474,7 +474,8 @@ class RecordConfig:
             self.quest_processing_profile = oculus_cfg.get("processing_profile")
             if (self.quest_processing_profile is not None
                     and float(self.fps) != float(oculus_cfg["action_smoothing_freq"])):
-                raise ValueError("Quest processing_profile cross_embodiment_v1 requires fps=30")
+                fps = oculus_cfg["action_smoothing_freq"]
+                raise ValueError(f"Quest processing_profile {self.quest_processing_profile} requires fps={fps:g}")
             self.use_gripper = oculus_cfg.get("use_gripper", True)
             self.oculus_ip = oculus_cfg.get("ip", "192.168.110.62")
             self.pose_scaler = oculus_cfg.get("pose_scaler", [1.0, 1.0])

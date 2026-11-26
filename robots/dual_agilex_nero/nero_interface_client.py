@@ -20,7 +20,8 @@ class NeroDualArmClient:
         self.port = port
         
         try:
-            self.server = zerorpc.Client(heartbeat=20, timeout=35)
+            # Match the server's default heartbeat period during long Home RPCs.
+            self.server = zerorpc.Client(heartbeat=5, timeout=45)
             self.server.connect(f"tcp://{ip}:{port}")
             log.info(f"[CLIENT] Connected to {ip}:{port}")
         except Exception as e:
@@ -43,6 +44,11 @@ class NeroDualArmClient:
         if self.server is None:
             raise ConnectionError("Nero server is not connected")
         return self.server.servo_p_OL_v2(robot_arm, pose.tolist(), list(tcp_in_native))
+
+    def set_cartesian_servo_enabled(self, robot_arm: str, enabled: bool) -> dict:
+        if self.server is None:
+            raise ConnectionError("Nero server is not connected")
+        return self.server.set_cartesian_servo_enabled(robot_arm, enabled)
     
     def left_robot_get_joint_positions(self) -> np.ndarray:
         """Get left arm joint positions (radians)."""

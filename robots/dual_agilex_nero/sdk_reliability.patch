@@ -1,0 +1,178 @@
+--- a/pyAgxArm/protocols/can_protocol/drivers/nero/default/driver.py
++++ b/pyAgxArm/protocols/can_protocol/drivers/nero/default/driver.py
+@@ -194,58 +194,37 @@
+     # -------------------------- Get --------------------------
+ 
+     def get_joint_angles(self):
+-        """Get current joint angles feedback.
+-
+-        Returns
+-        -------
+-        MessageAbstract[list[float]] | None
+-            The joint angles feedback.
+-            If the joint angles are not available, return None.
+-
+-        Message
+-        -------
+-        `list[float]`: joint angles, unit: rad
+-
+-        Examples
+-        --------
+-        >>> ja = robot.get_joint_angles()
+-        >>> if ja is not None:
+-        >>>     print(ja.msg)
+-        >>>     print(ja.hz, ja.timestamp)
+-        """
+-        joint_angles: Optional[
+-            MessageAbstract[ArmMsgFeedbackJointStates]
+-        ] = None
+-        if getattr(self, "_joint_angles", None) is None:
+-            self._joint_angles = MessageAbstract(
+-                msg=list([0.0] * self._JOINT_NUMS),
+-                msg_type=ArmMsgFeedbackJointStates.type_,
+-            )
+-        if getattr(self._parser, "joint_12", None) is not None:
+-            joint_angles = self._parser.joint_12
+-            self._joint_angles.msg[0] = joint_angles.msg.joint_1
+-            self._joint_angles.msg[1] = joint_angles.msg.joint_2
+-        if getattr(self._parser, "joint_34", None) is not None:
+-            joint_angles = self._parser.joint_34
+-            self._joint_angles.msg[2] = joint_angles.msg.joint_3
+-            self._joint_angles.msg[3] = joint_angles.msg.joint_4
+-        if getattr(self._parser, "joint_56", None) is not None:
+-            joint_angles = self._parser.joint_56
+-            self._joint_angles.msg[4] = joint_angles.msg.joint_5
+-            self._joint_angles.msg[5] = joint_angles.msg.joint_6
+-        if getattr(self._parser, "joint_7", None) is not None:
+-            joint_angles = self._parser.joint_7
+-            self._joint_angles.msg[6] = joint_angles.msg.joint_7
+-        if joint_angles is not None:
+-            self._joint_angles.timestamp = joint_angles.timestamp
+-            self._joint_angles.hz = self._ctx.fps.get_fps(
+-                joint_angles.msg_type)
+-            if Validator.is_joints(
+-                self._joint_angles.msg,
+-                length=self._JOINT_NUMS
+-            ):
+-                return self._joint_angles
+-        return None
++        """Return a copied seven-joint snapshot, timestamped by its oldest CAN part.
++
++        All four joint messages are required. The timestamp is a conservative
++        freshness bound, not a claim that CAN parts were sampled simultaneously.
++        No cached mutable MessageAbstract/list is returned to another thread.
++        """
++        from math import isfinite
++        parts = []
++        joints = []
++        for name, indices in (("joint_12", (1, 2)), ("joint_34", (3, 4)),
++                              ("joint_56", (5, 6)), ("joint_7", (7,))):
++            part = getattr(self._parser, name, None)
++            if part is None:
++                return None
++            stamp_before = float(part.timestamp)
++            values = [float(getattr(part.msg, f"joint_{index}")) for index in indices]
++            stamp_after = float(part.timestamp)
++            if (not isfinite(stamp_before) or not isfinite(stamp_after)
++                    or stamp_before <= 0 or stamp_after <= 0):
++                return None
++            # A concurrently refreshed part cannot make an older copied value
++            # appear fresh. The next caller can take another complete snapshot.
++            parts.append((min(stamp_before, stamp_after), part.msg_type))
++            joints.extend(values)
++        if not Validator.is_joints(joints, length=self._JOINT_NUMS):
++            return None
++        return MessageAbstract(
++            msg=joints, msg_type=ArmMsgFeedbackJointStates.type_,
++            timestamp=min(stamp for stamp, _ in parts),
++            hz=min(self._ctx.fps.get_fps(kind) for _, kind in parts),
++        )
+ 
+     def get_flange_pose(self):
+         """Get current flange pose feedback.
+--- a/pyAgxArm/protocols/can_protocol/comms/can_comm.py
++++ b/pyAgxArm/protocols/can_protocol/comms/can_comm.py
+@@ -1,6 +1,7 @@
+ #!/usr/bin/env python3
+ # -*- coding: utf-8 -*-
+ import errno
++import threading
+ import can
+ from can.message import Message
+ from platform import system
+@@ -57,6 +58,8 @@
+         self.send_bus = None
+         self.sysinfo: CanSystemInfoBase = None
+         self.last_error = None
++        self.last_tx_error = None
++        self._tx_error_lock = threading.Lock()
+         self._config = config.copy()
+         self._type = comm_type
+         self._channel = self._config["channel"]
+@@ -163,6 +166,9 @@
+             self._is_connected = True
+             self._is_stopped = False
+             self.last_error = None
++            # Only a real closed-bus reconnect starts a new TX session.
++            with self._tx_error_lock:
++                self.last_tx_error = None
+         except Exception as exc:
+             self.last_error = exc
+             self.close()
+@@ -189,20 +195,27 @@
+         self._is_stopped = True
+ 
+     def send(self, msg: Message, timeout=None):
+-        if self.send_bus is None:
+-            self.close()
+-            raise RuntimeError("CAN bus is not connected.")
+-
+-        try:
++        # A receive on a healthy controller does not acknowledge our command.
++        # Latch TX faults independently until the bus is closed and reconnected.
++        with self._tx_error_lock:
++            prior_error = self.last_tx_error
++        if prior_error is not None:
++            raise RuntimeError("CAN transmit fault is latched; close/reconnect required") from prior_error
++        try:
++            if self.send_bus is None:
++                raise RuntimeError("CAN bus is not connected.")
+             self.send_bus.send(msg, timeout)
+             self.last_error = None
+         except Exception as exc:
+-            self.last_error = exc
+-            err_kind = self._classify_can_error(exc)
+-            if err_kind in (errno.ENOBUFS, errno.ENETDOWN):
+-                return
+-            self.close()
+-            raise self.last_error
++            with self._tx_error_lock:
++                if self.last_tx_error is None:
++                    self.last_tx_error = exc
++            self.last_error = self.last_tx_error
++            # Preserve the existing treatment of hard disconnects. A known
++            # queue/interface error leaves RX open for diagnosis, but raises.
++            if self._classify_can_error(exc) not in (errno.ENOBUFS, errno.ENETDOWN):
++                self.close()
++            raise
+ 
+     def recv(self):
+         if self.recv_bus is None:
+--- a/pyAgxArm/protocols/can_protocol/drivers/core/driver_context.py
++++ b/pyAgxArm/protocols/can_protocol/drivers/core/driver_context.py
+@@ -39,12 +39,13 @@
+         self._tx_last_stamp: Dict[int, float] = {}
+ 
+     def has_comm_error(self) -> bool:
+-        return bool(self.comm is not None and getattr(self.comm, "last_error", None) is not None)
++        return self.get_comm_error() is not None
+     
+     def get_comm_error(self):
+         if self.comm is None:
+             return None
+-        return getattr(self.comm, "last_error", None)
++        tx_error = getattr(self.comm, "last_tx_error", None)
++        return tx_error if tx_error is not None else getattr(self.comm, "last_error", None)
+ 
+     def _resolve_comm_config(self, config: Optional[dict], comm: str) -> dict:
+         source = config if config is not None else self._config
