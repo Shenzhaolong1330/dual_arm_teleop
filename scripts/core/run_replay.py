@@ -1,13 +1,19 @@
 import argparse
 import copy
 import time
+
+import numpy as np
+from scipy.spatial.transform import Rotation
 import yaml
 import logging
 logging.basicConfig(level=logging.WARNING, format="%(message)s")
 from pathlib import Path
 from typing import Dict, Any
 from robots import SUPPORTED_ROBOTS, create_robot_config, create_robot
-from scripts.core.robot_selection import add_selection_arguments, load_session_config, merge_config
+from robots.dual_arm_schema import AXES, recording_semantics, validate_recording_semantics
+from scripts.core.robot_selection import (
+    ROBOT_DETAIL_CONFIG_FILES, add_selection_arguments, load_session_config, merge_config,
+)
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
 from lerobot.utils.robot_utils import busy_wait
 from lerobot.utils.utils import log_say
@@ -21,14 +27,6 @@ def _default_record_cfg_path() -> Path:
     return _default_scripts_dir() / "config" / "record_cfg.yaml"
 
 
-ROBOT_DETAIL_CONFIG_FILES = {
-    "dobot_dual_arm": "dobot_config.yaml",
-    "franka": "franka_config.yaml",
-    "franka_dual_arm": "franka_config.yaml",
-    "nero_dual_arm": "nero_cofig.yaml",
-    "arx_dual_arm": "arx_config.yaml",
-    "flexiv_dual_arm": "flexiv_config.yaml",
-}
 ROBOT_CONFIG_DIR = Path("config") / "robots"
 
 
@@ -77,6 +75,7 @@ class ReplayConfig:
         # global config
         self.dataset_name: str = cfg["dataset_name"]
         self.episode_idx: int = int(cfg.get("episode_idx", 0))
+        self.dataset_root = Path(cfg["dataset_root"]).expanduser() if cfg.get("dataset_root") else None
 
         # robot config
         # Support both `robot_ip` and legacy `ip` in YAML replay config.
@@ -87,7 +86,9 @@ class ReplayConfig:
         self.robot_config["robot_ip"] = self.robot_ip
         self.robot_config["robot_port"] = self.robot_port
         self.robot_config["control_mode"] = self.control_mode
-        self.robot_config["debug"] = False
+        self.robot_config["debug"] = (
+            bool(cfg.get("debug", False)) if cfg.get("robot_type") == "flexiv_wuji_dual_arm" else False
+        )
         # Finish behavior: mirror run_record defaults.
         self.reset_on_finish: bool = cfg.get("reset_on_finish", True)
         self.disconnect_on_finish: bool = cfg.get("disconnect_on_finish", False)
@@ -100,56 +101,95 @@ class ReplayConfig:
                 f"Supported types: {SUPPORTED_ROBOTS}"
             )
 
-def run_replay(replay_cfg: ReplayConfig):
+def _check_dex_replay_start(robot, dataset, frame_idx):
+    # A relative EE trajectory cannot be replayed from an arbitrary measured pose.
+    robot.rebase_action_origin()
+    obs = robot.get_observation()
+    names = list(dataset.features["observation.state"]["names"])
+    initial = np.asarray(dataset.hf_dataset[frame_idx]["observation.state"], dtype=float)
+    if initial.shape != (len(names),) or not np.isfinite(initial).all():
+        raise ValueError("Replay episode initial state is invalid")
+    expected = dict(zip(names, initial, strict=True))
+    for side in ("left", "right"):
+        keys = [f"{side}_ee_pose.{axis}" for axis in AXES]
+        live = np.array([obs[key] for key in keys], dtype=float)
+        target = np.array([expected[key] for key in keys])
+        delta_xyz = np.linalg.norm(live[:3] - target[:3])
+        delta_rot = (Rotation.from_rotvec(live[3:]) * Rotation.from_rotvec(target[3:]).inv()).magnitude()
+        hand_error = max(abs(float(obs[key]) - expected[key]) for key in names if key.startswith(f"{side}_hand_"))
+        if delta_xyz > 0.008 or delta_rot > 0.04 or hand_error > 0.12:
+            raise ValueError(
+                f"{side} replay start differs from the recorded anchor: "
+                f"{delta_xyz:.4f} m, {delta_rot:.4f} rad, hand {hand_error:.4f} rad. "
+                "Align the station to the first recorded observation before replay."
+            )
+
+
+def run_replay(replay_cfg: ReplayConfig, *, dry_run=False):
     episode_idx = replay_cfg.episode_idx
-
-    robot_config = create_robot_config(
-        replay_cfg.robot_type,
-        **replay_cfg.robot_config,
-    )
-    
-    robot = create_robot(replay_cfg.robot_type, robot_config)
-    robot.connect()
-    dataset = LeRobotDataset(replay_cfg.dataset_name)
-    episode_indices = dataset.hf_dataset["episode_index"]
+    dataset = LeRobotDataset(replay_cfg.dataset_name, root=getattr(replay_cfg, "dataset_root", None))
     selected_frame_indices = [
-        i for i, ep in enumerate(episode_indices) if int(ep) == episode_idx
+        i for i, ep in enumerate(dataset.hf_dataset["episode_index"]) if int(ep) == episode_idx
     ]
-
     if not selected_frame_indices:
-        available_eps = sorted({int(ep) for ep in episode_indices})
-        raise ValueError(
-            f"Episode index {episode_idx} not found in dataset {replay_cfg.dataset_name}. "
-            f"Available episodes: {available_eps[:20]}"
-            + ("..." if len(available_eps) > 20 else "")
-        )
+        raise ValueError(f"Episode {episode_idx} not found in {replay_cfg.dataset_name}")
 
-    action_names = dataset.features["action"]["names"]
-    log_say(
-        f"Replaying episode {episode_idx} with {len(selected_frame_indices)} frames"
-    )
-    for frame_idx in selected_frame_indices:
-        t0 = time.perf_counter()
-        action_vec = dataset.hf_dataset[frame_idx]["action"]
-        action = {
-            name: float(action_vec[i]) for i, name in enumerate(action_names)
-        }
-        # print(f"action: {action}")
-        robot.send_action(action)
+    dex_hand = replay_cfg.robot_type == "flexiv_wuji_dual_arm"
+    kwargs = dict(replay_cfg.robot_config)
+    if dex_hand:
+        kwargs["hand_command_fps"] = dataset.fps
+    robot_config = create_robot_config(replay_cfg.robot_type, **kwargs)
+    robot = create_robot(replay_cfg.robot_type, robot_config)
+    action_names = list(dataset.features["action"]["names"])
+    if dex_hand:
+        if dataset.meta.robot_type != robot.name or action_names != list(robot.action_features):
+            raise ValueError("The dataset does not match the Flexiv+Wuji 52-channel action order")
+        if list(dataset.features["observation.state"]["names"]) != list(robot.observation_features):
+            raise ValueError("The dataset does not match the Flexiv+Wuji 52-channel state order")
+        expected = recording_semantics(dataset.features, robot_config)
+        validate_recording_semantics(dataset.meta.info, dataset.features, expected)
 
-        busy_wait(1.0 / dataset.fps - (time.perf_counter() - t0))
+    actions = []
+    if dex_hand or dry_run:
+        for frame_idx in selected_frame_indices:
+            vector = np.asarray(dataset.hf_dataset[frame_idx]["action"], dtype=float)
+            if vector.shape != (len(action_names),) or not np.isfinite(vector).all():
+                raise ValueError(f"Invalid replay action at frame {frame_idx}")
+            actions.append(dict(zip(action_names, vector.tolist(), strict=True)))
+    if dry_run:
+        print(f"DRY_RUN_OK: episode {episode_idx}, {len(actions)} frames, {len(action_names)} actions/frame.")
+        return
 
-    # Match run_record finish behavior: reset to home first, then optional disconnect.
-    if replay_cfg.reset_on_finish:
+    try:
+        robot.connect()
+        if dex_hand:
+            _check_dex_replay_start(robot, dataset, selected_frame_indices[0])
+        log_say(f"Replaying episode {episode_idx} with {len(selected_frame_indices)} frames")
+        for j, frame_idx in enumerate(selected_frame_indices):
+            t0 = time.perf_counter()
+            action = actions[j] if actions else {
+                name: float(dataset.hf_dataset[frame_idx]["action"][i])
+                for i, name in enumerate(action_names)
+            }
+            robot.send_action(action)
+            busy_wait(max(0.0, 1.0 / dataset.fps - (time.perf_counter() - t0)))
+        if replay_cfg.reset_on_finish:
+            try:
+                robot.reset()
+            except Exception as exc:
+                if dex_hand:
+                    raise
+                logging.warning("reset_on_finish failed: %s", exc)
+    except BaseException:
         try:
-            robot.reset()
-        except Exception as reset_err:
-            logging.warning(f"[WARNING] reset_on_finish failed: {reset_err}")
-
-    if replay_cfg.disconnect_on_finish:
-        robot.disconnect()
+            robot.disconnect()
+        except Exception as cleanup_err:
+            logging.warning("Replay disconnect failed: %s", cleanup_err)
+        raise
     else:
-        logging.warning("[INFO] Skip robot.disconnect() to avoid stop/e-stop at session end.")
+        if dex_hand or replay_cfg.disconnect_on_finish:
+            robot.disconnect()
+
 
 def main(argv: list[str] | None = None):
     parser = argparse.ArgumentParser(description="Replay a recorded LeRobot episode.")
@@ -162,6 +202,7 @@ def main(argv: list[str] | None = None):
         default=_default_record_cfg_path(),
         help="Path to record_cfg.yaml.",
     )
+    parser.add_argument("--dry-run", action="store_true", help="Validate the dataset without connecting hardware.")
     args = parser.parse_args(argv)
     cfg = _load_record_cfg_yaml(args.config_path, robot_type=args.robot_type,
                                 station_path=args.station_config,
@@ -169,7 +210,10 @@ def main(argv: list[str] | None = None):
 
     replay_cfg = ReplayConfig(_hydrate_replay_robot_details(cfg["replay"]))
 
-    run_replay(replay_cfg)
+    if args.dry_run:
+        run_replay(replay_cfg, dry_run=True)
+    else:
+        run_replay(replay_cfg)
 
 
 if __name__ == "__main__":

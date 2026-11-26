@@ -30,6 +30,9 @@ from .dual_franka.franka_dual_arm import FrankaDualArm
 from .dual_flexiv_rizon4s.flexiv_dual_arm import FlexivDualArm
 
 
+from .dual_flexiv_wuji import FlexivWujiDualArm, FlexivWujiDualArmConfig
+
+
 # Robot type registry: {robot_type: (ConfigClass, RobotClass)}
 ROBOT_CONFIG_REGISTRY: Dict[str, tuple] = {
     # Single-arm robots
@@ -40,6 +43,7 @@ ROBOT_CONFIG_REGISTRY: Dict[str, tuple] = {
     "arx_dual_arm": (ArxDualArmConfig, ArxDualArm),
     "franka_dual_arm": (FrankaDualArmConfig, FrankaDualArm),
     "flexiv_dual_arm": (FlexivDualArmConfig, FlexivDualArm),
+    "flexiv_wuji_dual_arm": (FlexivWujiDualArmConfig, FlexivWujiDualArm),
 }
 
 # Supported robot types

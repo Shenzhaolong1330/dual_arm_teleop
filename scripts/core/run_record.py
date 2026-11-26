@@ -18,6 +18,7 @@ from robots.dual_arm_schema import (
     recording_semantics, validate_recording_semantics, finite_gripper_value,
 )
 from robots.camera_health import CameraStreamError, check_camera_health
+from teleoperators.quest_manus import QuestManusTeleop
 from teleoperators import (
     OculusTeleopConfig,
     OculusTeleop,
@@ -399,6 +400,13 @@ class RecordConfig:
         self.control_mode = teleop.get("control_mode", "oculus")
         self.dual_arm = teleop.get("dual_arm", True)
         self._parse_teleop_config(teleop)
+        self.manus_config = {}
+        if self.robot_type == "flexiv_wuji_dual_arm":
+            if self.mirror_teleop or not self.dual_arm:
+                raise ValueError("Flexiv+Wuji requires same-side, dual-arm Quest input")
+            if self.run_mode == RUN_MODE_MIX:
+                raise ValueError("Flexiv+Wuji supports run_record and run_policy. Mixed takeover still uses a scalar gripper contract.")
+            self.manus_config = dict(teleop.get("manus_config", {}))
         
         # Policy config is only required when the run mode actually executes a policy.
         self.policy_type: str | None = None
@@ -458,11 +466,18 @@ class RecordConfig:
         self.save_meta_period: int = time.get("save_meta_period", 1)
         
         # Cameras config (3 RealSense cameras: left wrist, right wrist, head)
-        self.left_wrist_cam_serial: str = cam["left_wrist_cam_serial"]
-        self.right_wrist_cam_serial: str = cam["right_wrist_cam_serial"]
-        self.head_cam_serial: str = cam["head_cam_serial"]
-        self.cam_width: int = cam["width"]
-        self.cam_height: int = cam["height"]
+        self.cameras_enabled = cam.get("enabled", True)
+        self.left_wrist_cam_serial = cam.get("left_wrist_cam_serial")
+        self.right_wrist_cam_serial = cam.get("right_wrist_cam_serial")
+        self.head_cam_serial = cam.get("head_cam_serial")
+        self.cam_width: int = cam.get("width", 424)
+        self.cam_height: int = cam.get("height", 240)
+        if self.robot_type == "flexiv_wuji_dual_arm" and self.cameras_enabled and not all(
+            (self.left_wrist_cam_serial, self.right_wrist_cam_serial, self.head_cam_serial)
+        ):
+            raise ValueError("Enabled RGB recording requires all three RealSense serial numbers")
+        if self.robot_type == "flexiv_wuji_dual_arm":
+            self.robot_extra_config["hand_command_fps"] = self.fps
         
         # Storage config
         self.push_to_hub: bool = storage.get("push_to_hub", False)
@@ -1911,7 +1926,9 @@ def _wait_for_next_episode_with_teleop(
                 continue
             action_values = teleop_action_processor((act, obs))
             robot_action_to_send = robot_action_processor((action_values, obs))
-            if any(key in robot.action_features for key in ("left_gripper_width", "right_gripper_width")):
+            if getattr(robot, "name", None) == "flexiv_wuji_dual_arm" or any(
+                key in robot.action_features for key in ("left_gripper_width", "right_gripper_width")
+            ):
                 events["metric_reset_held"] = _is_reset_requested_action(robot_action_to_send)
                 if events["metric_reset_held"]:
                     busy_wait(1 / fps)
@@ -1951,41 +1968,19 @@ def run_record(record_cfg: RecordConfig):
         # if not record_cfg.debug:
         #     check_joint_offsets(record_cfg)        
         
-        # Create RealSenseCamera configurations (3 cameras: left wrist, right wrist, head)
-        left_wrist_image_cfg = RealSenseCameraConfig(
-                                        serial_number_or_name=record_cfg.left_wrist_cam_serial,
-                                        fps=record_cfg.fps,
-                                        width=record_cfg.cam_width,
-                                        height=record_cfg.cam_height,
-                                        color_mode=ColorMode.RGB,
-                                        use_depth=False,
-                                        rotation=Cv2Rotation.NO_ROTATION)
-
-        right_wrist_image_cfg = RealSenseCameraConfig(
-                                        serial_number_or_name=record_cfg.right_wrist_cam_serial,
-                                        fps=record_cfg.fps,
-                                        width=record_cfg.cam_width,
-                                        height=record_cfg.cam_height,
-                                        color_mode=ColorMode.RGB,
-                                        use_depth=False,
-                                        rotation=Cv2Rotation.NO_ROTATION)
-
-        head_image_cfg = RealSenseCameraConfig(
-                                        serial_number_or_name=record_cfg.head_cam_serial,
-                                        fps=record_cfg.fps,
-                                        width=record_cfg.cam_width,
-                                        height=record_cfg.cam_height,
-                                        color_mode=ColorMode.RGB,
-                                        use_depth=False,
-                                        rotation=Cv2Rotation.NO_ROTATION)
-
-        # Create the robot and teleoperator configurations
         camera_config = {
-            "left_wrist_image": left_wrist_image_cfg,
-            "right_wrist_image": right_wrist_image_cfg,
-            "head_image": head_image_cfg,
-        }
-        
+            name: RealSenseCameraConfig(
+                serial_number_or_name=serial, fps=record_cfg.fps,
+                width=record_cfg.cam_width, height=record_cfg.cam_height,
+                color_mode=ColorMode.RGB, use_depth=False, rotation=Cv2Rotation.NO_ROTATION,
+            )
+            for name, serial in (
+                ("left_wrist_image", record_cfg.left_wrist_cam_serial),
+                ("right_wrist_image", record_cfg.right_wrist_cam_serial),
+                ("head_image", record_cfg.head_cam_serial),
+            )
+        } if getattr(record_cfg, "cameras_enabled", True) else {}
+
         # Create teleop config using the new method
         teleop_config = record_cfg.create_teleop_config()
         
@@ -2125,8 +2120,8 @@ def run_record(record_cfg: RecordConfig):
                 features=dataset_features,
                 robot_type=robot.name,
                 root=dataset_root,
-                use_videos=True,
-                image_writer_threads=4,
+                use_videos=bool(camera_config),
+                image_writer_threads=4 if camera_config else 0,
             )
             created_dataset = True
             if semantics:
@@ -2153,7 +2148,11 @@ def run_record(record_cfg: RecordConfig):
         # configure the teleop and policy
         if record_cfg.run_mode == RUN_MODE_RECORD:
             logging.info("====== [INFO] Running in teleoperation mode ======")
-            teleop = OculusTeleop(teleop_config)
+            teleop = (
+                QuestManusTeleop(teleop_config, record_cfg.manus_config)
+                if record_cfg.robot_type == "flexiv_wuji_dual_arm"
+                else OculusTeleop(teleop_config)
+            )
             policy = None
         elif record_cfg.run_mode == RUN_MODE_POLICY:
             logging.info("====== [INFO] Running in policy mode ======")
@@ -2180,9 +2179,20 @@ def run_record(record_cfg: RecordConfig):
                 },
             )
 
-        robot.connect()
-        if teleop is not None:
-            teleop.connect()
+        if record_cfg.robot_type == "flexiv_wuji_dual_arm":
+            # Check inputs before acquiring the hardware command paths.
+            if teleop is not None:
+                teleop.connect()
+            elif policy is not None:
+                expected = dataset_features[ACTION]["shape"]
+                output = policy.config.output_features.get(ACTION)
+                if output is None or tuple(output.shape) != tuple(expected):
+                    raise ValueError(f"Flexiv+Wuji policy requires action shape {expected}")
+            robot.connect()
+        else:
+            robot.connect()
+            if teleop is not None:
+                teleop.connect()
         loop_robot = ResetHomeOnRequestRobot(robot) if teleop is not None else robot
 
         episode_idx = 0
@@ -2191,6 +2201,8 @@ def run_record(record_cfg: RecordConfig):
 
         while episode_idx < record_cfg.num_episodes and not events["stop_recording"]:
             events["reset_episode"] = False
+            if record_cfg.robot_type == "flexiv_wuji_dual_arm":
+                robot.rebase_action_origin()
             logging.info(f"====== [RECORD] Recording episode {episode_idx + 1} of {record_cfg.num_episodes} ======")
             if record_cfg.run_mode == RUN_MODE_MIX:
                 mix_stats = run_mix_record_loop(
@@ -2351,7 +2363,7 @@ def run_record(record_cfg: RecordConfig):
                 logging.warning(f"[WARNING] reset_on_finish failed: {reset_err}")
 
         # Nero disconnect closes the RPC transport without stopping the arms.
-        if record_cfg.disconnect_on_finish:
+        if record_cfg.robot_type == "flexiv_wuji_dual_arm" or record_cfg.disconnect_on_finish:
             robot.disconnect()
         else:
             logging.info("[INFO] Skip robot.disconnect() to avoid stop/e-stop at session end.")
@@ -2516,7 +2528,17 @@ def main(argv: list[str] | None = None):
         from robots.dual_arm_schema import action_feature_names, observation_state_feature_names
         from robots.physical_alignment import EMBODIMENT_IDS, physical_metadata
         alignment = None
-        if record_cfg.robot_type in EMBODIMENT_IDS:
+        action_names = action_feature_names(use_gripper=record_cfg.use_gripper)
+        state_names = observation_state_feature_names(use_gripper=record_cfg.use_gripper)
+        if record_cfg.robot_type == "flexiv_wuji_dual_arm":
+            config = create_robot_config(record_cfg.robot_type, **record_cfg.robot_extra_config)
+            adapter = create_robot(record_cfg.robot_type, config)
+            action_names = list(adapter.action_features)
+            state_names = list(adapter.observation_features)
+            alignment = recording_semantics(
+                {"action": {"names": action_names}}, config, record_cfg.create_teleop_config(),
+            )
+        elif record_cfg.robot_type in EMBODIMENT_IDS:
             alignment = physical_metadata(create_robot_config(
                 record_cfg.robot_type, use_gripper=record_cfg.use_gripper,
                 gripper_max_open=record_cfg.gripper_max_open,
@@ -2533,8 +2555,8 @@ def main(argv: list[str] | None = None):
                         "head": record_cfg.head_cam_serial},
             "quest_processing": record_cfg.create_teleop_config().processing_metadata(),
             "physical_alignment": alignment,
-            "action_names": action_feature_names(use_gripper=record_cfg.use_gripper),
-            "observation_state_names": observation_state_feature_names(use_gripper=record_cfg.use_gripper),
+            "action_names": action_names,
+            "observation_state_names": state_names,
         }, indent=2, ensure_ascii=False))
         return
     run_record(record_cfg)

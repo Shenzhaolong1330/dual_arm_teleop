@@ -1,0 +1,29 @@
+robot_type: &robot_type flexiv_wuji_dual_arm
+
+record:
+  robot_type: *robot_type
+  repo_id: "{robot_type}/teleop"
+  debug:
+    robot_debug: true
+  fps: 30
+  run_mode: run_record
+  reset_on_finish: false
+  disconnect_on_finish: true
+  task:
+    description: "Bimanual Flexiv Rizon4s and Wuji Hand 2 manipulation"
+    num_episodes: 1
+    display: false
+    resume: false
+  time:
+    episode_time_sec: 60
+    reset_time_sec: 10
+  storage:
+    push_to_hub: false
+
+replay:
+  robot_type: *robot_type
+  dataset_name: "flexiv_wuji_dual_arm/teleop"
+  episode_idx: 0
+  debug: true
+  reset_on_finish: false
+  disconnect_on_finish: true

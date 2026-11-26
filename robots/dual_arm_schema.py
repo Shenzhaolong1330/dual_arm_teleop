@@ -148,6 +148,11 @@ def cartesian_action_keys(features: Mapping[str, Any]) -> tuple[str, ...]:
     return tuple(key for key in action_feature_names(use_gripper=False) if key in names)
 
 
+def dex_hand_action_keys(features: Mapping[str, Any]) -> tuple[str, ...]:
+    names = features.get("action", {}).get("names") or ()
+    return tuple(name for name in names if name.startswith(("left_hand_joint_", "right_hand_joint_")))
+
+
 def command_target_action(action, sent_action, features) -> dict[str, Any]:
     """Record adapter-returned effective targets in the public action frame.
 
@@ -155,7 +160,7 @@ def command_target_action(action, sent_action, features) -> dict[str, Any]:
     interpolation and measured motion are separate from these target deltas.
     """
     result = dict(action)
-    for key in cartesian_action_keys(features) + metric_gripper_keys(features):
+    for key in (*cartesian_action_keys(features), *metric_gripper_keys(features), *dex_hand_action_keys(features)):
         if not isinstance(sent_action, Mapping) or key not in sent_action:
             raise ValueError(f"send_action did not return effective target {key}")
         try:
@@ -185,6 +190,17 @@ def recording_semantics(features, robot_config=None, teleop_config=None) -> dict
         info[ACTION_SEMANTICS_KEY] = ACTION_SEMANTICS
     if metric_gripper_keys(features):
         info[GRIPPER_ACTION_SEMANTICS_KEY] = GRIPPER_ACTION_SEMANTICS
+    hand_keys = dex_hand_action_keys(features)
+    if hand_keys:
+        info["dex_hand_semantics"] = {
+            "version": 1,
+            "hand_model": "WujiHand2",
+            "hand_action": "absolute_effective_joint_target_rad",
+            "hand_observation": "absolute_measured_joint_position_rad",
+            "hand_joint_order": list(hand_keys),
+            "world_convention": "base_midpoint_x_forward_y_left_z_up_v1",
+            "episode_anchor": "measured_state_at_rebase",
+        }
     frame = getattr(robot_config, "observation_pose_frame", None)
     if frame in ("base", "world"):
         info["observation_pose_frame"] = frame
@@ -199,7 +215,7 @@ def recording_semantics(features, robot_config=None, teleop_config=None) -> dict
                 info["base_poses_in_world"] = extrinsics
     if teleop_config is not None:
         info["quest_processing"] = teleop_config.processing_metadata()
-    if robot_config is not None and hasattr(robot_config, "physical_calibration"):
+    if not hand_keys and robot_config is not None and hasattr(robot_config, "physical_calibration"):
         from robots.physical_alignment import physical_metadata
         info.update(physical_metadata(robot_config))
     return info

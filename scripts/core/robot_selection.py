@@ -13,6 +13,7 @@ ROBOT_DETAIL_CONFIG_FILES = {
     "nero_dual_arm": "nero_cofig.yaml",
     "arx_dual_arm": "arx_config.yaml",
     "flexiv_dual_arm": "flexiv_config.yaml",
+    "flexiv_wuji_dual_arm": "flexiv_wuji_config.yaml",
 }
 ROBOT_CONFIG_DIR = Path("config") / "robots"
 LEGACY_ROBOT_CONFIG_DIR = Path("DAS_config")
