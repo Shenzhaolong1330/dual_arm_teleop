@@ -305,36 +305,39 @@ class FlexivDualArm(Robot):
             self._zero_ft_sensor(side, robot)
 
         if self.config.switch_cartesian_mode_on_connect:
-            try:
-                robot.SwitchMode(self._flexivrdk.Mode.NRT_CARTESIAN_MOTION_FORCE)
-            except RuntimeError as exc:
-                raise RuntimeError(
-                    f"Failed to switch {side} Flexiv arm to NRT_CARTESIAN_MOTION_FORCE. "
-                    "Make sure the arm is not touching anything while ZeroFTSensor runs. "
-                    "If this is only a connection/reset smoke test, set "
-                    "`switch_cartesian_mode_on_connect: false` in flexiv_config.yaml."
-                ) from exc
-            robot.SetForceControlAxis([False, False, False, False, False, False])
-            impedance_scale = self.config.cartesian_impedance_stiffness_scale
-            damping = self.config.cartesian_impedance_damping_ratio
-            if impedance_scale is not None or damping is not None:
-                nominal_stiffness = np.asarray(robot.info().K_x_nom, dtype=float)
-                if (
-                    nominal_stiffness.shape != (6,)
-                    or not np.all(np.isfinite(nominal_stiffness))
-                    or np.any(nominal_stiffness <= 0.0)
-                ):
-                    raise RuntimeError(f"Invalid nominal Cartesian stiffness on {side} Flexiv arm")
-                scale = impedance_scale if impedance_scale is not None else 1.0
-                stiffness = (nominal_stiffness * scale).tolist()
-                if damping is None:
-                    robot.SetCartesianImpedance(stiffness)
-                else:
-                    robot.SetCartesianImpedance(stiffness, [damping] * 6)
-                logger.info(
-                    "[FLEXIV] %s Cartesian stiffness=%s (scale=%.2f), damping ratio=%.2f",
-                    side, stiffness, scale, 0.7 if damping is None else damping,
-                )
+            self._enable_cartesian_motion(side, robot)
+
+    def _enable_cartesian_motion(self, side: str, robot: Any) -> None:
+        try:
+            robot.SwitchMode(self._flexivrdk.Mode.NRT_CARTESIAN_MOTION_FORCE)
+        except RuntimeError as exc:
+            raise RuntimeError(
+                f"Failed to switch {side} Flexiv arm to NRT_CARTESIAN_MOTION_FORCE. "
+                "Make sure the arm is not touching anything while ZeroFTSensor runs. "
+                "If this is only a connection/reset smoke test, set "
+                "`switch_cartesian_mode_on_connect: false` in flexiv_config.yaml."
+            ) from exc
+        robot.SetForceControlAxis([False, False, False, False, False, False])
+        impedance_scale = self.config.cartesian_impedance_stiffness_scale
+        damping = self.config.cartesian_impedance_damping_ratio
+        if impedance_scale is not None or damping is not None:
+            nominal_stiffness = np.asarray(robot.info().K_x_nom, dtype=float)
+            if (
+                nominal_stiffness.shape != (6,)
+                or not np.all(np.isfinite(nominal_stiffness))
+                or np.any(nominal_stiffness <= 0.0)
+            ):
+                raise RuntimeError(f"Invalid nominal Cartesian stiffness on {side} Flexiv arm")
+            scale = impedance_scale if impedance_scale is not None else 1.0
+            stiffness = (nominal_stiffness * scale).tolist()
+            if damping is None:
+                robot.SetCartesianImpedance(stiffness)
+            else:
+                robot.SetCartesianImpedance(stiffness, [damping] * 6)
+            logger.info(
+                "[FLEXIV] %s Cartesian stiffness=%s (scale=%.2f), damping ratio=%.2f",
+                side, stiffness, scale, 0.7 if damping is None else damping,
+            )
 
     def _should_setup_grippers_on_connect(self) -> bool:
         if not self.config.use_gripper or self.config.debug:

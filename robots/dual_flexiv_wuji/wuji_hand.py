@@ -8,6 +8,7 @@ import re
 import threading
 import time
 from collections.abc import Generator, Sequence
+from dataclasses import dataclass
 
 import numpy as np
 
@@ -48,6 +49,27 @@ def checked_joint_positions(positions: Sequence[float]) -> np.ndarray:
     return values
 
 
+@dataclass
+class _PositionTransition:
+    goal: np.ndarray
+    remaining: int
+    smooth_steps: int = 0
+
+    def next_position(self, previous: np.ndarray) -> np.ndarray:
+        if self.remaining <= 1:
+            return self.goal
+        if not self.smooth_steps:
+            return previous + (self.goal - previous) / self.remaining
+        start = 1.0 - self.remaining / self.smooth_steps
+        end = start + 1.0 / self.smooth_steps
+        ease_start = start * start * (3.0 - 2.0 * start)
+        ease_end = end * end * (3.0 - 2.0 * end)
+        # Apply only this tick's remaining fraction. Updating the goal does not
+        # replace the last command or restart the transition for small changes.
+        fraction = (ease_end - ease_start) / (1.0 - ease_start)
+        return previous + fraction * (self.goal - previous)
+
+
 class WujiHand2Adapter:
     """Connect read-only; acquire motor control only on an explicit arm() call."""
 
@@ -61,6 +83,8 @@ class WujiHand2Adapter:
         command_fps: float = 30.0,
         publish_fps: float | None = None,
         control_mode: str = "position",
+        jump_threshold_rad: float | None = None,
+        jump_duration_sec: float = 0.20,
     ):
         if side not in ("left", "right"):
             raise ValueError("Wuji side must be left or right")
@@ -72,6 +96,10 @@ class WujiHand2Adapter:
             raise ValueError("publish_fps must be positive and finite")
         if control_mode not in ("position", "mit_v2"):
             raise ValueError("control_mode must be 'position' or 'mit_v2'")
+        if jump_threshold_rad is not None and (not math.isfinite(jump_threshold_rad) or jump_threshold_rad <= 0):
+            raise ValueError("jump_threshold_rad must be positive and finite")
+        if not math.isfinite(jump_duration_sec) or jump_duration_sec <= 0:
+            raise ValueError("jump_duration_sec must be positive and finite")
         self.side = side
         self._control_mode = control_mode
         self.address = address
@@ -83,8 +111,10 @@ class WujiHand2Adapter:
         if publish_fps is not None and publish_fps > command_fps:
             # Fit whole publisher ticks into one input frame (six ticks at 30 -> 200 Hz).
             self._interpolation_steps = int(publish_fps / command_fps)
+        self._jump_threshold_rad = jump_threshold_rad
+        self._jump_steps = math.ceil(jump_duration_sec / self._publish_period_s) if jump_threshold_rad is not None else 0
         self._io_lock = threading.RLock()
-        self._pending_target: tuple[np.ndarray, int] | None = None
+        self._pending_target: _PositionTransition | None = None
         self._publisher_stop = threading.Event()
         self._target_published = threading.Event()
         self._target_published.set()
@@ -350,11 +380,11 @@ class WujiHand2Adapter:
                 raise RuntimeError(f"{self._name} is not armed")
             self._check_publisher_error()
             values = checked_joint_positions(target).astype(np.float32).astype(np.float64)
-            if not interpolate or self.dry_run or not self._interpolation_steps:
+            if not interpolate or self.dry_run or not (self._interpolation_steps or self._jump_steps):
                 self.cancel_pending_actions()
                 self._publish_positions(values)
-            elif self._pending_target is None or not np.array_equal(values, self._pending_target[0]):
-                self._pending_target = (values, self._interpolation_steps)
+            elif self._pending_target is None or not np.array_equal(values, self._pending_target.goal):
+                self._queue_position(values)
                 self._target_published.clear()
                 if self._publisher_worker is None:
                     self._publisher_stop.clear()
@@ -364,6 +394,21 @@ class WujiHand2Adapter:
                     )
                     self._publisher_worker.start()
             return values.tolist()
+
+    def _queue_position(self, values: np.ndarray) -> None:
+        pending = self._pending_target
+        if self._jump_threshold_rad is not None:
+            if pending is None:
+                # After arming or pausing, use the hand's current encoder pose.
+                self._target = checked_joint_positions(self.get_positions())
+            reference = self._target if pending is None else pending.goal
+            if np.max(np.abs(values - reference)) > self._jump_threshold_rad:
+                self._pending_target = _PositionTransition(values, self._jump_steps, self._jump_steps)
+                return
+            if pending is not None and pending.smooth_steps and pending.remaining:
+                pending.goal = values
+                return
+        self._pending_target = _PositionTransition(values, max(1, self._interpolation_steps))
 
     def _publish_positions(self, values: np.ndarray) -> None:
         values = values.astype(np.float32).astype(np.float64)
@@ -389,18 +434,17 @@ class WujiHand2Adapter:
                 next_tick = time.monotonic() + period_s
                 if self._pending_target is None:
                     continue
-                target, remaining = self._pending_target
+                pending = self._pending_target
                 try:
                     self.get_positions()
-                    values = self._target + (target - self._target) / remaining if remaining > 1 else target
-                    self._publish_positions(values)
+                    self._publish_positions(pending.next_position(self._target))
                 except BaseException as exc:
                     self._publisher_error = exc
                     self._pending_target = None
                     self._target_published.set()
                     return
-                self._pending_target = (target, max(1, remaining - 1))
-                if remaining <= 1:
+                pending.remaining = max(0, pending.remaining - 1)
+                if not pending.remaining:
                     self._target_published.set()
 
     def cancel_pending_actions(self) -> None:
@@ -409,7 +453,8 @@ class WujiHand2Adapter:
             self._target_published.set()
 
     def wait_for_target(self) -> None:
-        if not self._target_published.wait(timeout=max(0.2, 2.0 * self._command_period_s)):
+        timeout = max(0.2, 2.0 * self._command_period_s) + self._jump_steps * self._publish_period_s
+        if not self._target_published.wait(timeout=timeout):
             raise TimeoutError(f"{self._name} did not publish its final position target")
         self.check_motion_health()
 

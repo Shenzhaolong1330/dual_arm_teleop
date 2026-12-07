@@ -8,7 +8,6 @@ from robots import (
     create_robot_config,
     create_robot,
 )
-from robots.dual_flexiv_wuji.config_flexiv_wuji import HOME_LIFT_HEIGHT_M, HOME_LIFT_SPEED_M_S
 import logging
 from scripts.core.robot_selection import (
     ROBOT_DETAIL_CONFIG_FILES, ROBOT_CONFIG_DIR, add_selection_arguments, load_selected_robot,
@@ -26,6 +25,9 @@ def _default_record_cfg_path() -> Path:
 
 
 def _apply_reset_runtime_overrides(robot_type: str, robot_cfg: Dict[str, Any]) -> None:
+    if robot_type == "flexiv_wuji_dual_arm":
+        robot_cfg["use_cartesian_servo_thread"] = False
+        return
     if robot_type != "flexiv_dual_arm":
         return
 
@@ -129,8 +131,6 @@ def main(argv: list[str] | None = None):
                 summary.update(
                     left_home_joints_rad=config.left_home_joints,
                     right_home_joints_rad=config.right_home_joints,
-                    home_lift_height_m=HOME_LIFT_HEIGHT_M,
-                    home_lift_speed_m_s=HOME_LIFT_SPEED_M_S,
                     home_joint_max_vel=config.home_joint_max_vel,
                     home_joint_max_acc=config.home_joint_max_acc,
                 )

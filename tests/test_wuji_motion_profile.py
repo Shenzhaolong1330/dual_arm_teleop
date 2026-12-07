@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from robots.dual_flexiv_wuji import wuji_hand
 from robots.dual_flexiv_wuji.wuji_hand import WujiHand2Adapter
 
 
@@ -92,6 +93,82 @@ def test_hold_cancels_the_interpolation_before_publishing_measured_position(monk
         Event().wait(0.04)
         assert hand.commands[-1] == [(0.0, 0.0, 0.0)] * 20
         assert len(hand.commands) == commands_after_hold
+    finally:
+        adapter.disarm()
+
+
+def test_jump_uses_forty_eased_ticks_and_keeps_the_deadline_with_a_moving_goal(monkeypatch):
+    adapter, hand = make_adapter(monkeypatch, publish_fps=200, jump_threshold_rad=0.50, jump_duration_sec=0.20)
+    adapter.arm()
+    # The hand may have shifted between arming and the first glove target.
+    monkeypatch.setattr(adapter, "_read_positions", lambda **kwargs: np.full(20, 0.25))
+    adapter._publisher_worker = SimpleNamespace(join=lambda: None)
+    now = 0.0
+    monkeypatch.setattr(wuji_hand, "time", SimpleNamespace(monotonic=lambda: now))
+
+    def wait(timeout):
+        nonlocal now
+        count = len(hand.commands)
+        if count == 40:
+            return True
+        now += timeout
+        if count and count % 6 == 0:
+            adapter.send_action([1.0 + count / 600.0] * 20)
+        return False
+
+    monkeypatch.setattr(adapter._publisher_stop, "wait", wait)
+    try:
+        assert adapter.send_action([1.0] * 20) == [1.0] * 20
+        assert hand.commands == []
+        adapter._run_position_publisher(adapter._publish_period_s)
+        emitted = np.array([command[0][0] for command in hand.commands])
+        assert now == pytest.approx(0.20)
+        assert emitted[0] == pytest.approx(0.25 + (1.0 - 0.25) * (1 / 40) ** 2 * (3 - 2 / 40))
+        assert np.all(np.diff(emitted) > 0)
+        assert emitted[-1] == pytest.approx(1.06)
+        assert adapter._target_published.is_set()
+    finally:
+        adapter.disarm()
+
+
+def test_new_jump_mid_transition_restarts_from_last_published_command(monkeypatch):
+    adapter, _ = make_adapter(monkeypatch, publish_fps=200, jump_threshold_rad=0.50)
+    adapter.arm()
+    adapter._publisher_worker = SimpleNamespace(join=lambda: None)
+    try:
+        adapter.send_action([1.0] * 20)
+        pending = adapter._pending_target
+        for _ in range(25):
+            adapter._publish_positions(pending.next_position(adapter._target))
+            pending.remaining -= 1
+        previous = adapter._target.copy()
+        adapter.send_action([-0.5] * 20)
+        replacement = adapter._pending_target
+        assert replacement.remaining == 40
+        assert replacement is not pending
+        np.testing.assert_array_equal(adapter._target, previous)
+        new_sample = replacement.next_position(previous)
+        assert np.max(np.abs(new_sample - previous)) < 0.003
+        assert np.all(new_sample < previous)
+    finally:
+        adapter.disarm()
+
+
+def test_small_goal_after_pause_uses_six_ticks_from_current_feedback(monkeypatch):
+    adapter, _ = make_adapter(monkeypatch, publish_fps=200, jump_threshold_rad=0.50)
+    adapter.arm()
+    adapter._publisher_worker = SimpleNamespace(join=lambda: None)
+    try:
+        adapter.send_action([1.0] * 20)
+        adapter.cancel_pending_actions()
+        assert adapter._pending_target is None
+        assert adapter._target_published.is_set()
+        monkeypatch.setattr(adapter, "_read_positions", lambda **kwargs: np.full(20, 0.25))
+        adapter.send_action([0.75] * 20)
+        pending = adapter._pending_target
+        assert pending.remaining == 6
+        assert pending.smooth_steps == 0
+        np.testing.assert_allclose(pending.next_position(adapter._target), 0.25 + 0.50 / 6)
     finally:
         adapter.disarm()
 

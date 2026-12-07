@@ -17,7 +17,7 @@ from robots.dual_flexiv_wuji.config_flexiv_wuji import (
     TELEOP_MAX_JOINT_VELOCITY_RAD_S,
     TELEOP_MAX_TARGET_LEAD_RAD,
 )
-from robots.dual_flexiv_wuji.constrained_ik import ConstrainedIK, FlexivRDKKinematics
+from robots.dual_flexiv_wuji.constrained_ik import ConstrainedIK, FlexivRDKKinematics, RDKJointLimits
 
 
 HOME = np.array([
@@ -60,11 +60,20 @@ def finite_difference(pose, q):
     return np.column_stack(columns)
 
 
-def test_calibrated_model_tcp_jacobian_matches_differentiated_fk():
+@pytest.mark.parametrize("roll_deg", [0, -45, 45])
+def test_calibrated_model_tcp_jacobian_matches_differentiated_fk(roll_deg):
     rdk = FakeRDKModel()
-    model = FlexivRDKKinematics(rdk, tcp_in_flange=[0.02, 0.01, 0.13, 1, 0, 0, 0])
+    tcp_in_flange = [0.02, 0.01, 0.13, 1, 0, 0, 0]
+    base_model = FlexivRDKKinematics(rdk, tcp_in_flange=tcp_in_flange)
+    mounting = Rotation.from_euler("x", roll_deg, degrees=True)
+    model = FlexivRDKKinematics(rdk, tcp_in_flange=tcp_in_flange, base_to_rdk_rotation=mounting)
     rdk.model = model
     tcp, jacobian = model.evaluate(HOME)
+    base_tcp, _ = base_model.evaluate(HOME)
+    np.testing.assert_allclose(tcp[:3], mounting.apply(base_tcp[:3]), atol=1e-12)
+    expected_orientation = mounting * Rotation.from_quat(base_tcp[[4, 5, 6, 3]])
+    observed_orientation = Rotation.from_quat(tcp[[4, 5, 6, 3]])
+    assert (expected_orientation.inv() * observed_orientation).magnitude() < 1e-12
     np.testing.assert_allclose(
         jacobian, finite_difference(lambda q: model.evaluate(q)[0], HOME), atol=1e-7,
     )
@@ -74,6 +83,23 @@ def test_calibrated_model_tcp_jacobian_matches_differentiated_fk():
     wrong[0] += 0.05
     with pytest.raises(RuntimeError, match="TCP disagrees"):
         model.validate_against_rdk(HOME, flange, wrong)
+
+
+def test_wuji_rdk_world_axes_are_not_rotated_twice():
+    robot = flexiv_wuji.FlexivWujiDualArm(flexiv_wuji.FlexivWujiDualArmConfig(
+        rdk_world_aligned_with_station=True,
+        left_base_pose_in_world=[0, 0.16, 0, 0.9238795325, -0.3826834324, 0, 0],
+        right_base_pose_in_world=[0, -0.16, 0, 0.9238795325, 0.3826834324, 0, 0],
+    ))
+    measured = np.array([0.75, 0.1, 0.15, 1, 0, 0, 0])
+    lift = np.array([0, 0, 0.2, 0, 0, 0])
+    for side, offset in (("left", 0.16), ("right", -0.16)):
+        observation = {}
+        robot._add_arm_observation(observation, side, SimpleNamespace(
+            states=lambda: SimpleNamespace(tcp_pose=measured),
+        ))
+        np.testing.assert_allclose(list(observation.values()), [0.75, 0.1 + offset, 0.15, 0, 0, 0])
+        np.testing.assert_array_equal(robot._public_delta_to_base(side, lift), lift)
 
 
 @pytest.mark.parametrize("try_linear_step", [False, True])
@@ -160,7 +186,7 @@ def test_live_ik_accepts_reachable_joint_motion_beyond_the_previous_step(joint_d
     assert np.all((solved >= LOWER) & (solved <= UPPER))
 
 
-@pytest.mark.parametrize("version", [1, 2, 3, 4, 5])
+@pytest.mark.parametrize("version", [1, 2, 3, 4, 5, 6])
 def test_incremental_tcp_targets_and_unreachable_input(monkeypatch, version):
     config = create_robot_config(
         "flexiv_wuji_dual_arm", arm_control_version=version, debug=False,
@@ -169,10 +195,10 @@ def test_incremental_tcp_targets_and_unreachable_input(monkeypatch, version):
     robot = create_robot("flexiv_wuji_dual_arm", config)
     model = FlexivRDKKinematics(FakeRDKModel())
     start = model.evaluate(HOME)[0]
+    joint_step = config.teleop_joint_limits()[0] if version >= 5 else (0.045 if version < 3 else None)
     for side in SIDES:
         robot._ik[side] = ConstrainedIK(
-            model, HOME, LOWER, UPPER,
-            max_joint_step_rad=TELEOP_MAX_JOINT_STEP_RAD if version >= 5 else (0.045 if version < 3 else None),
+            model, HOME, LOWER, UPPER, max_joint_step_rad=joint_step,
             home_nullspace_max_step_rad=config.ik_home_nullspace_max_step_rad if version >= 4 else None,
         )
         robot._active_joint_targets[side] = HOME.copy()
@@ -208,7 +234,7 @@ def test_incremental_tcp_targets_and_unreachable_input(monkeypatch, version):
         assert 0 < accepted <= config.max_cartesian_delta
         np.testing.assert_allclose(robot._cached_left_pose7[0], before_rejection[0] + accepted)
         assert len(commands) == 91
-        assert np.max(np.abs(commands[-1][1] - commands[-2][1])) <= TELEOP_MAX_JOINT_STEP_RAD + 1e-9
+        assert np.max(np.abs(commands[-1][1] - commands[-2][1])) <= joint_step + 1e-9
     else:
         assert step["left_delta_ee_pose.x"] == 0.
         robot._send_impedance_deltas(step)
@@ -262,14 +288,54 @@ def test_legacy_arm_dispatch_sends_admissible_delta_with_motion_caps(monkeypatch
     np.testing.assert_array_equal(robot._cached_left_pose7, goals[0])
 
 
+def test_native_cartesian_actions_reuse_the_gripper_servo(monkeypatch):
+    config = create_robot_config(
+        "flexiv_wuji_dual_arm", debug=False, arm_control_version=7,
+        use_cartesian_servo_thread=True, send_arms_parallel=False,
+        cartesian_acceleration_scale=1.2,
+    )
+    robot = create_robot("flexiv_wuji_dual_arm", config)
+    robot.is_connected = True
+    commands = []
+    for side in SIDES:
+        setattr(robot, f"_{side}_robot", SimpleNamespace(
+            fault=lambda: False, SendCartesianMotionForce=lambda *args: commands.append(args),
+        ))
+        monkeypatch.setattr(robot._hands[side], "prepare_action", lambda q: q)
+        monkeypatch.setattr(robot._hands[side], "send_action", lambda q: q)
+
+    action = dict.fromkeys(robot.action_features, 0.)
+    action.update({"left_delta_ee_pose.x": 0.05, "right_delta_ee_pose.x": 0.01})
+    sent = robot.send_teleop_action(action, {"left": 1, "right": None})
+    assert sent["left_delta_ee_pose.x"] == pytest.approx(0.02)
+    assert sent["right_delta_ee_pose.x"] == 0.0
+    robot._send_cartesian_pose_targets(robot._servo_left_target_pose7, robot._servo_right_target_pose7)
+    assert [command[0][0] for command in commands] == pytest.approx([0.02, 0.0])
+    for command in commands:
+        assert command[-4:] == pytest.approx((0.8, 1.2, 3.6, 7.2))
+
+
 @pytest.mark.parametrize("blocked", [None, "joint_step", "tracking_lag", "unreachable"])
-def test_v5_retries_inside_x_embodiment_input_caps_and_guards_dispatch(monkeypatch, blocked):
-    config = create_robot_config("flexiv_wuji_dual_arm", debug=False)
-    assert config.arm_control_version == 5
+@pytest.mark.parametrize("version", [5, 6])
+def test_bounded_ik_retries_and_guards_dispatch(monkeypatch, blocked, version):
+    config = create_robot_config(
+        "flexiv_wuji_dual_arm", debug=False, arm_control_version=version,
+        ik_max_joint_step_rad=0.027, joint_max_target_lead_rad=0.065,
+        joint_max_velocity_rad_s=0.62, joint_max_acceleration_rad_s2=1.7,
+    )
+    if version == 6:
+        limits = (0.027, 0.065, 0.62, 1.7)
+    else:
+        limits = (
+            TELEOP_MAX_JOINT_STEP_RAD, TELEOP_MAX_TARGET_LEAD_RAD,
+            TELEOP_MAX_JOINT_VELOCITY_RAD_S, TELEOP_MAX_JOINT_ACCELERATION_RAD_S2,
+        )
+    assert config.teleop_joint_limits() == limits
+    step_limit, lead_limit, velocity_limit, acceleration_limit = limits
     robot = create_robot("flexiv_wuji_dual_arm", config)
     pose = np.array([0., 0., 0., 1., 0., 0., 0.])
-    feedback = HOME - TELEOP_MAX_TARGET_LEAD_RAD if blocked == "tracking_lag" else HOME
-    target_q = HOME + (0.2 if blocked == "joint_step" else 0.01)
+    feedback = HOME - lead_limit if blocked == "tracking_lag" else HOME
+    target_q = HOME + step_limit * (1.1 if blocked == "joint_step" else 0.75)
     goals = []
     commands = []
 
@@ -302,6 +368,8 @@ def test_v5_retries_inside_x_embodiment_input_caps_and_guards_dispatch(monkeypat
     assert Rotation.from_quat(goals[0][[4, 5, 6, 3]]).magnitude() == pytest.approx(0.04)
     if blocked is None:
         assert len(commands) == 1
+        np.testing.assert_array_equal(commands[0][2], np.full(7, velocity_limit))
+        np.testing.assert_array_equal(commands[0][3], np.full(7, acceleration_limit))
         assert action["left_delta_ee_pose.x"] == pytest.approx(0.01)
         assert action["left_delta_ee_pose.rx"] == pytest.approx(0.02)
         np.testing.assert_array_equal(robot._active_joint_targets["left"], target_q)
@@ -418,7 +486,7 @@ def test_flexiv_startup_checks_joint_feedback_before_switching_mode(monkeypatch,
         np.testing.assert_array_equal(q, outside if scenario == "near_limit" else HOME)
 
     monkeypatch.setattr(flexiv_wuji, "time", SimpleNamespace(monotonic=lambda: now, sleep=advance))
-    monkeypatch.setattr(flexiv_wuji, "FlexivRDKKinematics", lambda model, tcp_in_flange: SimpleNamespace(
+    monkeypatch.setattr(flexiv_wuji, "FlexivRDKKinematics", lambda model, **kwargs: SimpleNamespace(
         validate_against_rdk=calibrate,
         evaluate=lambda q: (np.r_[q[:3], 1.0, 0.0, 0.0, 0.0], None),
     ))
@@ -461,7 +529,7 @@ def test_flexiv_startup_checks_joint_feedback_before_switching_mode(monkeypatch,
         expected = np.clip(outside, LOWER, UPPER)
         np.testing.assert_array_equal(robot._ik["right"].reference_q, expected)
         robot._ik["left"] = robot._ik["right"]
-        monkeypatch.setattr(robot, "_arm_state", lambda side: states())
+        monkeypatch.setattr(robot, "_arm_state", lambda side, **kwargs: states())
         robot._refresh_cached_poses()
         np.testing.assert_array_equal(robot._active_joint_targets["right"], expected)
         assert "Projected the IK seed into the command limits" in caplog.text
@@ -512,31 +580,28 @@ def test_shared_home_profile_with_asymmetric_limits_and_short_moves(distance_sca
 
 
 @pytest.mark.parametrize("scenario", [
-    "arms_only", "full_home", "invalid_target", "unreachable_lift", "lift_feedback",
-    "primitive_status", "hand_failure", "joint_timeout",
+    "arms_only", "full_home", "invalid_target", "invalid_feedback", "unsettled_start",
+    "hand_failure", "joint_timeout",
 ])
-@pytest.mark.parametrize("version", [3, 4, 5])
-def test_joint_home_and_ik_reference(monkeypatch, scenario, version):
+@pytest.mark.parametrize("version", [3, 4, 5, 7])
+def test_direct_joint_home_and_ik_reference(monkeypatch, scenario, version):
     start_q = HOME.copy()
     start_q[-1] += 1.43
     right_target = HOME.copy()
     if scenario == "invalid_target":
         right_target[-1] = UPPER[-1] + 0.1
-    base_rotation = {
-        "left": Rotation.from_euler("y", -7, degrees=True),
-        "right": Rotation.from_euler("y", 9, degrees=True),
-    }
     config = create_robot_config(
         "flexiv_wuji_dual_arm", debug=False, arm_control_version=version,
+        use_cartesian_servo_thread=version == 7,
         left_home_joints=HOME.tolist(), right_home_joints=right_target.tolist(),
-        home_joint_max_vel=0.065, home_joint_max_acc=0.08,
-        left_base_pose_in_world=[0, 0.30, 0, *base_rotation["left"].as_quat()[[3, 0, 1, 2]]],
-        right_base_pose_in_world=[0, -0.30, 0, *base_rotation["right"].as_quat()[[3, 0, 1, 2]]],
+        home_joint_max_vel=0.30, home_joint_max_acc=2.0, home_joint_timeout_sec=0.35,
     )
     robot = create_robot("flexiv_wuji_dual_arm", config)
     now = 0.0
     commands = []
     stopped_arms = []
+    servo_events = []
+    cartesian_session = version == 7 and scenario != "arms_only"
 
     def advance(seconds):
         nonlocal now
@@ -545,24 +610,18 @@ def test_joint_home_and_ik_reference(monkeypatch, scenario, version):
 
     monkeypatch.setattr(flexiv_wuji, "time", SimpleNamespace(monotonic=lambda: now, sleep=advance))
     joint_mode = "joint_impedance"
-    primitive_mode = "primitive_execution"
+    cartesian_mode = "cartesian_motion_force"
     nominal_stiffness = np.linspace(100, 700, 7)
-
-    def coord(position, rotation, frame, seed):
-        return SimpleNamespace(position=position, rotation=rotation, frame=frame, seed=seed)
 
     class Arm:
         def __init__(self, side, q, kinematics):
             self.side = side
             self.q = q.copy()
             self.kinematics = kinematics
-            self.initial_tcp = kinematics.evaluate(q)[0]
             self.target = None
             self.arrives_at = None
-            self.current_mode = joint_mode
+            self.current_mode = cartesian_mode if cartesian_session else joint_mode
             self.mode_changes = []
-            self.lift_commands = []
-            self.lift_arrived_at = None
             self.impedance_restored_at = None
             self.home_profile = None
 
@@ -580,42 +639,16 @@ def test_joint_home_and_ik_reference(monkeypatch, scenario, version):
 
         def states(self):
             if self.arrives_at is not None and now >= self.arrives_at:
-                if self.current_mode == primitive_mode:
-                    self.q = self.target
-                    self.lift_arrived_at = now
-                else:
-                    # Preserve the existing Home assertion against measured, not commanded, joints.
-                    self.q = self.target + 0.002
+                # Verify Home feedback against measured, rather than commanded, joints.
+                self.q = self.target + 0.002
                 self.arrives_at = None
-            tcp = self.kinematics.evaluate(self.q)[0]
-            if scenario == "lift_feedback" and self.side == "right" and self.lift_arrived_at is not None:
-                # The controller reports arrival, but the measured TCP is off the requested line.
-                tcp[:3] += base_rotation[self.side].inv().apply([0.01, 0., 0.])
-            return SimpleNamespace(q=self.q, dq=np.zeros(7), tcp_pose=tcp)
+            dq = np.full(7, 0.10) if scenario == "unsettled_start" else np.zeros(7)
+            return SimpleNamespace(q=self.q, dq=dq, tcp_pose=self.kinematics.evaluate(self.q)[0])
 
         def SwitchMode(self, mode):
+            assert mode in (joint_mode, cartesian_mode)
             self.current_mode = mode
             self.mode_changes.append(mode)
-
-        def ExecutePrimitive(self, name, params, wait_started):
-            assert self.current_mode == primitive_mode
-            assert name == "MoveL"
-            assert wait_started is False
-            target = params["target"]
-            assert list(target.frame) == ["TRAJ", "START"]
-            assert params["zoneRadius"] == "ZFine"
-            np.testing.assert_array_equal(target.rotation, np.zeros(3))
-            initial_rotation = Rotation.from_quat(self.initial_tcp[[4, 5, 6, 3]])
-            world_delta = base_rotation[self.side].apply(initial_rotation.apply(target.position))
-            self.lift_commands.append((now, world_delta))
-            self.target = np.deg2rad(target.seed)
-            self.arrives_at = now + (0.05 if self.side == "left" else 0.20)
-
-        def primitive_states(self):
-            assert self.current_mode == primitive_mode
-            if scenario == "primitive_status" and self.side == "right":
-                return {"reachedTarget": False}
-            return {"reachedTarget": bool(self.lift_commands and now - self.lift_commands[-1][0] >= 0.05)}
 
         def info(self):
             return SimpleNamespace(K_q_nom=nominal_stiffness)
@@ -628,7 +661,9 @@ def test_joint_home_and_ik_reference(monkeypatch, scenario, version):
 
         def SendJointPosition(self, q, dq, max_velocity, max_acceleration):
             assert self.current_mode == joint_mode
-            assert self.impedance_restored_at is not None
+            if cartesian_session:
+                assert servo_events == ["pause"]
+                assert self.impedance_restored_at is not None
             self.target = np.array(q)
             np.testing.assert_array_equal(self.target, HOME)
             assert dq == [0.0] * 7
@@ -647,6 +682,14 @@ def test_joint_home_and_ik_reference(monkeypatch, scenario, version):
 
         def Stop(self):
             stopped_arms.append(self.side)
+
+        def SetForceControlAxis(self, enabled):
+            assert self.current_mode == cartesian_mode
+            assert enabled == [False] * 6
+
+        def SetNullSpacePosture(self, q):
+            assert self.current_mode == cartesian_mode
+            np.testing.assert_allclose(q, HOME + 0.002)
 
     class Hand:
         def __init__(self, side):
@@ -689,40 +732,45 @@ def test_joint_home_and_ik_reference(monkeypatch, scenario, version):
             self.disconnected = True
 
     robot._flexivrdk = SimpleNamespace(
-        Coord=coord,
-        Mode=SimpleNamespace(NRT_JOINT_IMPEDANCE=joint_mode, NRT_PRIMITIVE_EXECUTION=primitive_mode),
+        Mode=SimpleNamespace(NRT_JOINT_IMPEDANCE=joint_mode, NRT_CARTESIAN_MOTION_FORCE=cartesian_mode),
     )
+    if cartesian_session:
+        monkeypatch.setattr(robot, "_stop_cartesian_servo_thread", lambda: servo_events.append("pause"))
+        monkeypatch.setattr(robot, "_start_cartesian_servo_thread", lambda: servo_events.append("resume"))
+        monkeypatch.setattr(robot, "_zero_ft_sensor", lambda side, arm: None)
     robot._arms_only = scenario == "arms_only"
     robot.is_connected = True
     hands = {side: Hand(side) for side in ("left", "right")}
     robot._hands = hands
     arms = {}
     for side in SIDES:
-        # With this TCP, the straight configuration cannot rise even to the first waypoint.
         q = start_q.copy()
         if side == "right":
             q[-1] -= 0.4
-            if scenario == "unreachable_lift":
-                q.fill(0.0)
         kinematics = FlexivRDKKinematics(FakeRDKModel(), tcp_in_flange=[0.02, 0.01, 0.09, 1, 0, 0, 0])
         arms[side] = Arm(side, q, kinematics)
         setattr(robot, f"_{side}_robot", arms[side])
-        robot._ik[side] = ConstrainedIK(
-            kinematics, q if version == 3 else HOME, LOWER, UPPER,
-            joint_window_rad=0.35 if version == 3 else None,
-            max_joint_step_rad=TELEOP_MAX_JOINT_STEP_RAD if version in (3, 5) else None,
-            home_nullspace_max_step_rad=config.ik_home_nullspace_max_step_rad if version >= 4 else None,
-        )
+        if version == 7:
+            robot._native_joint_limits[side] = RDKJointLimits(LOWER, UPPER)
+            robot._ik_reference_joints[side] = HOME.copy()
+        else:
+            robot._ik[side] = ConstrainedIK(
+                kinematics, q if version == 3 else HOME, LOWER, UPPER,
+                joint_window_rad=0.35 if version == 3 else None,
+                max_joint_step_rad=TELEOP_MAX_JOINT_STEP_RAD if version in (3, 5) else None,
+                home_nullspace_max_step_rad=config.ik_home_nullspace_max_step_rad if version >= 4 else None,
+            )
         robot._joint_velocity_limits[side] = np.ones(7)
         if version == 3:
             with pytest.raises(ValueError, match="outside the initial"):
                 robot._send_joint_impedance_target(side, HOME)
+        if side == "right" and scenario == "invalid_feedback":
+            arms[side].q[0] = UPPER[0] + 0.01
 
     failures = {
         "invalid_target": (ValueError, "right Flexiv configured Home target .*J7="),
-        "unreachable_lift": (RuntimeError, "right Flexiv pre-Home lift is unreachable"),
-        "lift_feedback": (TimeoutError, "pre-Home lift"),
-        "primitive_status": (TimeoutError, "pre-Home lift"),
+        "invalid_feedback": (ValueError, "right Flexiv Home feedback .*J1="),
+        "unsettled_start": (TimeoutError, "Flexiv arms did not settle before Home"),
         "hand_failure": (RuntimeError, "Left hand lost Home feedback"),
         "joint_timeout": (TimeoutError, "right Flexiv arm"),
     }
@@ -735,27 +783,20 @@ def test_joint_home_and_ik_reference(monkeypatch, scenario, version):
     else:
         robot.go_home()
 
-    if scenario in ("invalid_target", "unreachable_lift"):
+    if scenario in ("invalid_target", "invalid_feedback", "unsettled_start"):
         assert commands == []
-        assert all(not arm.lift_commands for arm in arms.values())
-        return
-
-    for arm in arms.values():
-        [(_, offset)] = arm.lift_commands
-        np.testing.assert_allclose(offset, [0., 0., 0.20], atol=1e-8)
-
-    assert arms["left"].lift_commands[0][0] == arms["right"].lift_commands[0][0]
-    assert max(arm.lift_commands[0][0] for arm in arms.values()) <= arms["left"].lift_arrived_at
-    if scenario in ("lift_feedback", "primitive_status"):
-        assert commands == []
-        assert all(arm.impedance_restored_at is None for arm in arms.values())
+        assert all(not arm.mode_changes for arm in arms.values())
         return
 
     first_home_command = min(at for _, at in commands)
-    assert arms["left"].lift_arrived_at < arms["right"].lift_arrived_at <= first_home_command
     for arm in arms.values():
-        assert arm.mode_changes == [primitive_mode, joint_mode]
-        assert arms["right"].lift_arrived_at <= arm.impedance_restored_at <= first_home_command
+        modes = [joint_mode] if cartesian_session else []
+        if cartesian_session and scenario not in failures:
+            modes.append(cartesian_mode)
+            assert servo_events == ["pause", "resume"]
+        assert arm.mode_changes == modes
+        if cartesian_session:
+            assert arm.impedance_restored_at <= first_home_command
 
     for normalized_limits in zip(*(arm.home_profile for arm in arms.values()), strict=True):
         values = np.concatenate(normalized_limits)
@@ -780,7 +821,11 @@ def test_joint_home_and_ik_reference(monkeypatch, scenario, version):
         assert set(starts) == {"left_arm", "right_arm"}
     for side in ("left", "right"):
         measured = HOME + 0.002
-        np.testing.assert_allclose(robot.get_ik_reference_joints()[side], measured if version == 3 else HOME)
+        expected_reference = measured if version == 3 or cartesian_session else HOME
+        np.testing.assert_allclose(robot.get_ik_reference_joints()[side], expected_reference)
         np.testing.assert_allclose(robot._active_joint_targets[side], measured)
-        upper_q = np.minimum(UPPER, measured + 0.35) if version == 3 else UPPER
-        np.testing.assert_allclose(robot._ik[side].upper_q, upper_q)
+        if version == 7:
+            assert not robot._ik
+        else:
+            upper_q = np.minimum(UPPER, measured + 0.35) if version == 3 else UPPER
+            np.testing.assert_allclose(robot._ik[side].upper_q, upper_q)

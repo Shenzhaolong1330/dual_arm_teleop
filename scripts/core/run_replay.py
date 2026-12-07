@@ -204,6 +204,7 @@ def run_replay(replay_cfg: ReplayConfig, *, dry_run=False):
     try:
         robot.connect()
         if dex_hand:
+            robot.go_home()
             _check_dex_replay_start(robot, dataset, selected_frame_indices[0], joint_anchor)
         log_say(f"Replaying episode {episode_idx} with {len(selected_frame_indices)} frames")
         for j, frame_idx in enumerate(selected_frame_indices):
@@ -221,7 +222,7 @@ def run_replay(replay_cfg: ReplayConfig, *, dry_run=False):
         if replay_cfg.reset_on_finish:
             try:
                 if dex_hand:
-                    robot.rebase_action_origin()
+                    robot.go_home()
                 else:
                     robot.reset()
             except Exception as exc:

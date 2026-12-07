@@ -69,6 +69,27 @@ def validate_rdk_joint_feedback(joints, lower_q, upper_q, *, label: str) -> np.n
     return q
 
 
+class RDKJointLimits:
+    """Controller joint bounds for native motion, independent of Python IK."""
+
+    def __init__(self, lower_q: np.ndarray, upper_q: np.ndarray):
+        self._rdk_lower_q = _vector(lower_q, DOF, "RDK q_min").copy()
+        self._rdk_upper_q = _vector(upper_q, DOF, "RDK q_max").copy()
+        if np.any(self._rdk_lower_q >= self._rdk_upper_q):
+            raise ValueError("RDK joint limits must have q_min < q_max for every joint")
+
+    def validate_joint_limits(self, joints, *, label: str = "Joint position") -> np.ndarray:
+        return validate_rdk_joint_limits(joints, self._rdk_lower_q, self._rdk_upper_q, label=label)
+
+    def validate_joint_feedback(self, joints, *, label: str) -> np.ndarray:
+        return validate_rdk_joint_feedback(joints, self._rdk_lower_q, self._rdk_upper_q, label=label)
+
+    def project_joint_feedback(self, joints, *, label: str) -> np.ndarray:
+        """Form an in-bounds reference from validated encoder feedback."""
+        q = self.validate_joint_feedback(joints, label=label)
+        return np.clip(q, self._rdk_lower_q, self._rdk_upper_q)
+
+
 def _positive_bound(value, name: str) -> np.ndarray:
     array = np.asarray(value, dtype=float)
     if array.ndim == 0:
@@ -102,12 +123,14 @@ def _kinematics_template() -> dict:
 
 
 class FlexivRDKKinematics:
-    """Use RDK-synced kinematics with the controller's active flange-to-TCP transform."""
+    """Use RDK-synced mechanical geometry and return poses in the controller's frame."""
 
-    def __init__(self, model, link: str = "flange", *, tcp_in_flange=None):
+    def __init__(self, model, link: str = "flange", *, tcp_in_flange=None,
+                 base_to_rdk_rotation: Rotation | None = None):
         if link != "flange":
             raise ValueError("Calibrated Rizon4s chain must end at flange; pass the active TCP transform separately")
         self._model = model
+        self._base_to_rdk = None if base_to_rdk_rotation is None else base_to_rdk_rotation.as_matrix()
         pose = _vector(
             [0, 0, 0, 1, 0, 0, 0] if tcp_in_flange is None else tcp_in_flange,
             7, "flange-to-TCP pose",
@@ -155,10 +178,15 @@ class FlexivRDKKinematics:
             position = position + rotation @ self._tcp_position
             rotation = rotation @ self._tcp_rotation
         linear = np.cross(axes, position - origins)
+        if self._base_to_rdk is not None:
+            position = self._base_to_rdk @ position
+            rotation = self._base_to_rdk @ rotation
+            linear = linear @ self._base_to_rdk.T
+            axes = axes @ self._base_to_rdk.T
         return _pose(position, rotation), np.vstack((linear.T, axes.T))
 
     def evaluate(self, joints) -> tuple[np.ndarray, np.ndarray]:
-        """TCP pose in RDK base frame and spatial Jacobian ordered linear, angular."""
+        """TCP pose in controller coordinates and Jacobian ordered linear, angular."""
         return self._evaluate(joints, at_tcp=True)
 
     def validate_against_rdk(self, joints, flange_pose, tcp_pose) -> None:
@@ -200,7 +228,7 @@ def _orientation_derivative(rotvec: np.ndarray) -> np.ndarray:
     return np.eye(3) - 0.5 * skew + coefficient * (skew @ skew)
 
 
-class ConstrainedIK:
+class ConstrainedIK(RDKJointLimits):
     """Warm-start bounded TCP IK with an optional secondary posture task."""
 
     def __init__(
@@ -210,6 +238,7 @@ class ConstrainedIK:
         position_tolerance_m: float = 0.001, orientation_tolerance_rad: float = 0.015,
         home_nullspace_max_step_rad: float | None = None,
     ):
+        super().__init__(lower_q, upper_q)
         self._kinematics = kinematics
         self._step = None if max_joint_step_rad is None else _positive_bound(
             max_joint_step_rad, "per-action joint step",
@@ -217,10 +246,6 @@ class ConstrainedIK:
         self._window = None if joint_window_rad is None else _positive_bound(
             joint_window_rad, "initial joint window",
         ).copy()
-        self._rdk_lower_q = _vector(lower_q, DOF, "RDK q_min").copy()
-        self._rdk_upper_q = _vector(upper_q, DOF, "RDK q_max").copy()
-        if np.any(self._rdk_lower_q >= self._rdk_upper_q):
-            raise ValueError("RDK joint limits must have q_min < q_max for every joint")
         self.reference_q = self.validate_joint_limits(reference_q, label="IK reference q")
         self.lower_q = self._rdk_lower_q.copy()
         self.upper_q = self._rdk_upper_q.copy()
@@ -241,27 +266,15 @@ class ConstrainedIK:
         self._position_tol, self._orientation_tol = tolerances
         self._home_nullspace_step = home_nullspace_max_step_rad
 
-    def with_reference(self, reference_q, *, use_teleop_limits: bool = True) -> ConstrainedIK:
-        """Copy the solver with a new reference, or use the standard Home lift IK."""
+    def with_reference(self, reference_q) -> ConstrainedIK:
+        """Copy the solver with a new reference posture."""
         return ConstrainedIK(
             self._kinematics, reference_q, self._rdk_lower_q, self._rdk_upper_q,
-            joint_window_rad=self._window if use_teleop_limits else None,
-            max_joint_step_rad=self._step if use_teleop_limits else None,
+            joint_window_rad=self._window, max_joint_step_rad=self._step,
             previous_weight=self._previous_weight, reference_weight=self._reference_weight,
             position_tolerance_m=self._position_tol, orientation_tolerance_rad=self._orientation_tol,
-            home_nullspace_max_step_rad=self._home_nullspace_step if use_teleop_limits else None,
+            home_nullspace_max_step_rad=self._home_nullspace_step,
         )
-
-    def validate_joint_limits(self, joints, *, label: str = "Joint position") -> np.ndarray:
-        return validate_rdk_joint_limits(joints, self._rdk_lower_q, self._rdk_upper_q, label=label)
-
-    def validate_joint_feedback(self, joints, *, label: str) -> np.ndarray:
-        return validate_rdk_joint_feedback(joints, self._rdk_lower_q, self._rdk_upper_q, label=label)
-
-    def project_joint_feedback(self, joints, *, label: str) -> np.ndarray:
-        """Form an in-bounds reference from validated encoder feedback."""
-        q = self.validate_joint_feedback(joints, label=label)
-        return np.clip(q, self._rdk_lower_q, self._rdk_upper_q)
 
     def validate_seed(self, joints, *, label: str = "IK seed") -> np.ndarray:
         if self._window is None:

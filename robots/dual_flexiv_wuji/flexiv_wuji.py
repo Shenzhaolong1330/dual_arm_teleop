@@ -20,19 +20,13 @@ from robots.dual_flexiv_rizon4s.flexiv_dual_arm import (
     _clip_norm,
     _pose7_to_pose6,
 )
-from .config_flexiv_wuji import (
-    HOME_LIFT_HEIGHT_M,
-    HOME_LIFT_SPEED_M_S,
-    TELEOP_MAX_JOINT_ACCELERATION_RAD_S2,
-    TELEOP_MAX_JOINT_STEP_RAD,
-    TELEOP_MAX_JOINT_VELOCITY_RAD_S,
-    TELEOP_MAX_TARGET_LEAD_RAD,
-    FlexivWujiDualArmConfig,
-)
+from robots.pose_frames import BaseToWorldTransform
+from .config_flexiv_wuji import FlexivWujiDualArmConfig
 from .constrained_ik import (
     ConstrainedIK,
     FlexivRDKKinematics,
     JointLimitError,
+    RDKJointLimits,
     validate_rdk_joint_feedback,
     validate_rdk_joint_limits,
 )
@@ -40,8 +34,6 @@ from .wuji_hand import WUJI_JOINT_NAMES, WujiHand2Adapter
 
 logger = logging.getLogger(__name__)
 _EE_DELTA_KEYS = {side: tuple(f"{side}_delta_ee_pose.{axis}" for axis in AXES) for side in SIDES}
-_HOME_LIFT_CHECK_STEPS = 10
-_HOME_LIFT_ACCEL_M_S2 = 0.30
 
 
 def _joint_keys(side: str) -> tuple[str, ...]:
@@ -89,9 +81,18 @@ class FlexivWujiDualArm(FlexivDualArm):
 
     def __init__(self, config: FlexivWujiDualArmConfig) -> None:
         super().__init__(config)
+        self._base_to_rdk_rotation: dict[str, Rotation] = {}
+        if config.rdk_world_aligned_with_station:
+            for side in SIDES:
+                base_pose = _finite_vector(getattr(config, f"{side}_base_pose_in_world"), 7, f"{side} base pose")
+                self._base_to_rdk_rotation[side] = Rotation.from_quat(base_pose[[4, 5, 6, 3]])
+                self._observation_transforms[side] = BaseToWorldTransform(
+                    [*base_pose[:3], 1., 0., 0., 0.], name=f"{side} RDK world to station",
+                )
         self._command_lock = threading.RLock()
         self._arms_only = False
         self._ik: dict[str, ConstrainedIK] = {}
+        self._native_joint_limits: dict[str, RDKJointLimits] = {}
         self._ik_reference_joints: dict[str, np.ndarray] = {}
         self._active_joint_targets: dict[str, np.ndarray] = {}
         self._joint_velocity_limits: dict[str, np.ndarray] = {}
@@ -105,6 +106,8 @@ class FlexivWujiDualArm(FlexivDualArm):
                 command_fps=config.hand_command_fps,
                 publish_fps=config.hand_publish_fps,
                 control_mode=config.hand_control_mode,
+                jump_threshold_rad=config.hand_jump_threshold_rad,
+                jump_duration_sec=config.hand_jump_duration_sec,
             )
             for side in SIDES
         }
@@ -213,7 +216,7 @@ class FlexivWujiDualArm(FlexivDualArm):
 
     def _finish_prepare_robot(self, side: str, robot: Any) -> None:
         config = self.config
-        if config.zero_ft_sensor_on_connect:
+        if config.zero_ft_sensor_on_connect and not self._cartesian_session:
             self._zero_ft_sensor(side, robot)
 
         info = robot.info()
@@ -259,15 +262,30 @@ class FlexivWujiDualArm(FlexivDualArm):
         if reference is None:
             reference = q
 
+        maximum_velocity = _finite_vector(info.dq_max, 7, f"{side} Flexiv joint maximum velocity")
+        if np.any(maximum_velocity <= 0.0):
+            raise RuntimeError(f"Invalid joint speed limits for {side} Flexiv")
+        self._joint_velocity_limits[side] = maximum_velocity
+        self._ik_reference_joints[side] = reference.copy()
+        if config.arm_control_version == 7:
+            self._native_joint_limits[side] = RDKJointLimits(lower_q, upper_q)
+            self._active_joint_targets[side] = q.copy()
+            if self._cartesian_session:
+                self._enable_cartesian_teleop(side, robot, q)
+            else:
+                self._enable_joint_impedance(side, robot, info.K_q_nom)
+            return
+
         tool = self._flexivrdk.Tool(robot)
         kinematics = FlexivRDKKinematics(
             self._flexivrdk.Model(robot), tcp_in_flange=tool.params().tcp_location,
+            base_to_rdk_rotation=self._base_to_rdk_rotation.get(side),
         )
         kinematics.validate_against_rdk(state.q, state.flange_pose, state.tcp_pose)
         legacy_limits = config.arm_control_version < 3
         joint_step = config.ik_max_joint_step_rad if legacy_limits else None
-        if config.arm_control_version >= 5:
-            joint_step = TELEOP_MAX_JOINT_STEP_RAD
+        if config.arm_control_version in (5, 6):
+            joint_step = config.teleop_joint_limits()[0]
         ik = ConstrainedIK(
             kinematics, reference, lower_q, upper_q,
             joint_window_rad=config.ik_joint_window_rad if legacy_limits else None,
@@ -282,14 +300,9 @@ class FlexivWujiDualArm(FlexivDualArm):
         )
         q = ik.validate_seed(q, label=f"{side} Flexiv startup feedback")
 
-        maximum_velocity = _finite_vector(info.dq_max, 7, f"{side} Flexiv joint maximum velocity")
-        if np.any(maximum_velocity <= 0.0):
-            raise RuntimeError(f"Invalid joint speed limits for {side} Flexiv")
-        self._enable_joint_impedance(side, robot, info.K_q_nom)
         self._ik[side] = ik
-        self._ik_reference_joints[side] = reference.copy()
         self._active_joint_targets[side] = q.copy()
-        self._joint_velocity_limits[side] = maximum_velocity
+        self._enable_joint_impedance(side, robot, info.K_q_nom)
         logger.info(
             "[FLEXIV] %s joint impedance enabled with %.2f nominal stiffness and damping %.2f",
             side, config.joint_impedance_stiffness_scale, config.joint_impedance_damping_ratio,
@@ -305,7 +318,27 @@ class FlexivWujiDualArm(FlexivDualArm):
             [self.config.joint_impedance_damping_ratio] * 7,
         )
 
-    def _arm_state(self, side: str, *, mode_name: str = "NRT_JOINT_IMPEDANCE") -> Any:
+    @property
+    def _cartesian_session(self) -> bool:
+        return self.config.arm_control_version == 7 and self.config.use_cartesian_servo_thread and not self._arms_only
+
+    @property
+    def _session_mode_name(self) -> str:
+        return "NRT_CARTESIAN_MOTION_FORCE" if self._cartesian_session else "NRT_JOINT_IMPEDANCE"
+
+    def _enable_cartesian_teleop(self, side: str, robot: Any, q: np.ndarray) -> None:
+        self._zero_ft_sensor(side, robot)
+        self._enable_cartesian_motion(side, robot)
+        # Start the controller's null-space task from the measured posture.
+        robot.SetNullSpacePosture(q.tolist())
+        self._ik_reference_joints[side] = q.copy()
+
+    def _start_cartesian_servo_thread(self) -> None:
+        if self._cartesian_session:
+            super()._start_cartesian_servo_thread()
+
+    def _arm_state(self, side: str, *, mode_name: str | None = None) -> Any:
+        mode_name = self._session_mode_name if mode_name is None else mode_name
         robot = getattr(self, f"_{side}_robot")
         lock = getattr(self, f"_{side}_robot_lock")
         with lock:
@@ -314,22 +347,43 @@ class FlexivWujiDualArm(FlexivDualArm):
                 raise RuntimeError(f"{side} Flexiv arm is not ready in {mode_name}")
             return robot.states()
 
+    def _position_limits(self, side: str) -> RDKJointLimits:
+        if self.config.arm_control_version == 7:
+            return self._native_joint_limits[side]
+        return self._ik[side]
+
     def _refresh_cached_poses(self) -> None:
         # Rebase the integration frame to measured joint feedback.
         self._unaccepted_teleop_deltas.clear()
         if not self.config.debug:
             for side in SIDES:
                 label = f"{side} Flexiv feedback"
-                ik = self._ik[side]
-                q = ik.validate_seed(ik.project_joint_feedback(self._arm_state(side).q, label=label), label=label)
+                state = self._arm_state(side)
+                q = self._position_limits(side).project_joint_feedback(state.q, label=label)
+                if self.config.arm_control_version == 7:
+                    pose = _finite_vector(state.tcp_pose, 7, label)
+                    if np.linalg.norm(pose[3:]) < 1e-8:
+                        raise RuntimeError(f"{label} has an invalid TCP quaternion")
+                else:
+                    ik = self._ik[side]
+                    q = ik.validate_seed(q, label=label)
+                    pose = ik.pose(q)
                 self._active_joint_targets[side] = q.copy()
-                setattr(self, f"_cached_{side}_pose7", ik.pose(q))
+                setattr(self, f"_cached_{side}_pose7", pose)
         self._reset_servo_targets_from_cached()
 
     def check_hand_motion_health(self) -> None:
         with self._command_lock:
             for hand in self._hands.values():
                 hand.get_positions()
+
+    def pause_hand_motion(self) -> None:
+        """Leave the last command active and clear goals submitted before the pedal release."""
+        if self.config.hand_jump_threshold_rad is None:
+            return
+        with self._command_lock:
+            for hand in self._hands.values():
+                hand.cancel_pending_actions()
 
     def wait_for_hand_targets(self) -> None:
         """Publish the final finger targets before a successfully completed replay ends."""
@@ -386,6 +440,7 @@ class FlexivWujiDualArm(FlexivDualArm):
             finally:
                 self._arms_only = False
                 self._ik.clear()
+                self._native_joint_limits.clear()
                 self._ik_reference_joints.clear()
                 self._active_joint_targets.clear()
                 self._joint_velocity_limits.clear()
@@ -427,19 +482,31 @@ class FlexivWujiDualArm(FlexivDualArm):
         with self._command_lock:
             self._require_connected()
             try:
+                if self._cartesian_session:
+                    self._pause_cartesian_servo()
                 self._refresh_cached_poses()
-                if not self.config.debug:
+                if not self.config.debug and not self._cartesian_session:
                     for side in SIDES:
-                        if not self._send_joint_impedance_target(side, self._active_joint_targets[side]):
+                        if not self._send_joint_impedance_target(
+                            side, self._active_joint_targets[side], home=self.config.arm_control_version == 7,
+                        ):
                             raise RuntimeError(f"{side} Flexiv moved away from its measured hold target during rebase")
                 if not self._arms_only:
                     for hand in self._hands.values():
                         hand.hold()
+                self._start_cartesian_servo_thread()
                 self._prev_observation = None
                 return {side: self._active_joint_targets[side].tolist() for side in SIDES}
             except BaseException:
                 self._disconnect_after_failure()
                 raise
+
+    def _pause_cartesian_servo(self) -> None:
+        self._check_cartesian_servo_error()
+        self._stop_cartesian_servo_thread()
+        if self._servo_thread is not None:
+            raise RuntimeError("Flexiv Cartesian servo must stop before changing its motion reference")
+        self._check_cartesian_servo_error()
 
     def reset(self) -> None:
         """Return the arms and hands to Home at the recording reset boundary."""
@@ -505,112 +572,17 @@ class FlexivWujiDualArm(FlexivDualArm):
                 for hand in self._hands.values():
                     hand.disconnect()
 
-    def _plan_home_lift(
-        self, side: str, measured_q: np.ndarray, measured_tcp: np.ndarray,
-    ) -> tuple[Any, np.ndarray]:
-        label = f"{side} Flexiv pre-Home lift"
-        if np.linalg.norm(measured_tcp[3:]) < 1e-8:
-            raise ValueError(f"{label} start TCP has an invalid quaternion")
-        ik = self._ik[side]
-        q = ik.project_joint_feedback(measured_q, label=label)
-        ik = ik.with_reference(q, use_teleop_limits=False)
-        model_tcp = ik.pose(q)
-        lift = self._public_delta_to_base(side, np.array([0., 0., HOME_LIFT_HEIGHT_M, 0., 0., 0.]))[:3]
-        # Check that the whole lift is reachable before sending either arm a MoveL.
-        for step in range(1, _HOME_LIFT_CHECK_STEPS + 1):
-            fraction = step / _HOME_LIFT_CHECK_STEPS
-            target = model_tcp.copy()
-            target[:3] += lift * fraction
-            q = ik.solve(target, q, try_linear_step=True)
-            if q is None:
-                height_cm = HOME_LIFT_HEIGHT_M * fraction * 100
-                raise RuntimeError(f"{label} is unreachable at {height_cm:g} cm")
-
-        # TRAJ START uses the initial TCP axes. A zero relative rotation preserves orientation.
-        start_rotation = Rotation.from_quat(measured_tcp[[4, 5, 6, 3]])
-        move_target = self._flexivrdk.Coord(
-            start_rotation.inv().apply(lift).tolist(),
-            [0.0] * 3,
-            ["TRAJ", "START"],
-            np.rad2deg(q).tolist(),
-        )
-        target_tcp = measured_tcp.copy()
-        target_tcp[:3] += lift
-        return move_target, target_tcp
-
-    def _at_home_lift_tcp(self, side: str, state: Any, target: np.ndarray) -> bool:
-        tcp = _finite_vector(state.tcp_pose, 7, f"{side} Flexiv lift TCP feedback")
-        position_error = np.linalg.norm(tcp[:3] - target[:3])
-        orientation_error = (
-            Rotation.from_quat(tcp[[4, 5, 6, 3]]) * Rotation.from_quat(target[[4, 5, 6, 3]]).inv()
-        ).magnitude()
-        return bool(
-            position_error <= 2 * self.config.ik_position_tolerance_m
-            and orientation_error <= 2 * self.config.ik_orientation_tolerance_rad
-        )
-
-    def _lift_arms_before_home(self) -> None:
-        mode_name = "NRT_PRIMITIVE_EXECUTION"
-        mode = self._flexivrdk.Mode.NRT_PRIMITIVE_EXECUTION
-        arms = {side: getattr(self, f"_{side}_robot") for side in SIDES}
-        locks = {side: getattr(self, f"_{side}_robot_lock") for side in SIDES}
-        for side, arm in arms.items():
-            with locks[side]:
-                arm.SwitchMode(mode)
-
-        lifts = {}
-        for side in SIDES:
-            state = self._arm_state(side, mode_name=mode_name)
-            tcp = _finite_vector(state.tcp_pose, 7, f"{side} Flexiv lift start TCP")
-            lifts[side] = self._plan_home_lift(side, state.q, tcp)
-
-        logger.info("[FLEXIV] Lifting both TCPs %.0f cm before Home", HOME_LIFT_HEIGHT_M * 100)
-
-        def start_lift(side: str) -> None:
-            with locks[side]:
-                arms[side].ExecutePrimitive("MoveL", {
-                    "target": lifts[side][0],
-                    "vel": HOME_LIFT_SPEED_M_S,
-                    "acc": _HOME_LIFT_ACCEL_M_S2,
-                    "zoneRadius": "ZFine",
-                }, False)
-
-        self._run_parallel_robot_calls(tuple((side, partial(start_lift, side)) for side in SIDES))
-        travel_sec = HOME_LIFT_HEIGHT_M / HOME_LIFT_SPEED_M_S + HOME_LIFT_SPEED_M_S / _HOME_LIFT_ACCEL_M_S2
-        deadline = time.monotonic() + travel_sec + self.config.home_joint_timeout_sec
-        while True:
-            pending = []
-            for side, arm in arms.items():
-                state = self._arm_state(side, mode_name=mode_name)
-                self._ik[side].validate_joint_feedback(state.q, label=f"{side} Flexiv lift feedback")
-                dq = _finite_vector(state.dq, 7, f"{side} Flexiv lift dq")
-                with locks[side]:
-                    reached = arm.primitive_states().get("reachedTarget")
-                if not (
-                    reached and np.max(np.abs(dq)) <= 0.02
-                    and self._at_home_lift_tcp(side, state, lifts[side][1])
-                ):
-                    pending.append(side)
-            if not pending:
-                break
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError(f"{', '.join(pending)} Flexiv arm did not reach its pre-Home lift target")
-            time.sleep(min(0.05, remaining))
-
-        for side, arm in arms.items():
-            with locks[side]:
-                self._enable_joint_impedance(side, arm, arm.info().K_q_nom)
-
     def go_home(self) -> None:
-        """Lift both arm TCPs before returning the connected arms and hands to Home."""
+        """Return the connected arms and hands directly to their configured Home."""
         with self._command_lock:
             self._require_connected()
             config = self.config
-            targets = {
-                side: _finite_vector(self._home_joints_for_side(side), 7, f"{side}_home_joints")
-                for side in SIDES
-            }
+            targets = {}
+            for side in SIDES:
+                joints = self._home_joints_for_side(side)
+                if config.debug and not joints:
+                    joints = [0.0] * 7
+                targets[side] = _finite_vector(joints, 7, f"{side}_home_joints")
             use_measured_reference = {
                 side: self._configured_ik_reference(side) is None for side in SIDES
             }
@@ -631,9 +603,9 @@ class FlexivWujiDualArm(FlexivDualArm):
                     raise
                 return
 
-            def feedback(side: str) -> tuple[np.ndarray, np.ndarray]:
-                state = self._arm_state(side)
-                q = self._ik[side].validate_joint_feedback(state.q, label=f"{side} Flexiv Home feedback")
+            def feedback(side: str, mode_name: str = "NRT_JOINT_IMPEDANCE") -> tuple[np.ndarray, np.ndarray]:
+                state = self._arm_state(side, mode_name=mode_name)
+                q = self._position_limits(side).validate_joint_feedback(state.q, label=f"{side} Flexiv Home feedback")
                 dq = _finite_vector(state.dq, 7, f"{side} Flexiv dq")
                 return q, dq
 
@@ -654,21 +626,30 @@ class FlexivWujiDualArm(FlexivDualArm):
                     yield min(deadline, now + 0.05)
 
             try:
+                start_mode = self._session_mode_name
+                if self._cartesian_session:
+                    self._pause_cartesian_servo()
                 for side, target in targets.items():
                     label = f"{side} Flexiv configured Home target"
-                    self._ik[side].validate_joint_limits(target, label=label)
-                    if not use_measured_reference[side]:
+                    self._position_limits(side).validate_joint_limits(target, label=label)
+                    if config.arm_control_version != 7 and not use_measured_reference[side]:
                         self._ik[side].validate_seed(target, label=label)
 
                 hand_moves = [] if self._arms_only else self._hand_home_moves()
                 # Use stable, measured start poses after the last teleop commands.
                 deadline = time.monotonic() + config.home_joint_timeout_sec
-                while any(np.max(np.abs(feedback(side)[1])) > 0.02 for side in SIDES):
+                while any(np.max(np.abs(feedback(side, start_mode)[1])) > 0.02 for side in SIDES):
                     if time.monotonic() >= deadline:
                         raise TimeoutError("Flexiv arms did not settle before Home")
                     time.sleep(0.05)
 
-                self._lift_arms_before_home()
+                if self._cartesian_session:
+                    for side in SIDES:
+                        arm = getattr(self, f"_{side}_robot")
+                        lock = getattr(self, f"_{side}_robot_lock")
+                        with lock:
+                            self._enable_joint_impedance(side, arm, arm.info().K_q_nom)
+
                 distances = np.stack([np.abs(targets[side] - feedback(side)[0]) for side in SIDES])
                 velocity_caps = np.minimum(
                     config.home_joint_max_vel, np.stack([self._joint_velocity_limits[side] for side in SIDES]),
@@ -694,9 +675,14 @@ class FlexivWujiDualArm(FlexivDualArm):
                     q, dq = feedback(side)
                     if not at_joints(q, dq, targets[side]):
                         raise RuntimeError(f"{side} Flexiv arm did not stay at Home")
-                    ik = self._ik[side]
                     label = f"{side} Flexiv settled Home feedback"
-                    q = ik.project_joint_feedback(q, label=label)
+                    q = self._position_limits(side).project_joint_feedback(q, label=label)
+                    if config.arm_control_version == 7:
+                        settled[side] = q
+                        if use_measured_reference[side]:
+                            self._ik_reference_joints[side] = q.copy()
+                        continue
+                    ik = self._ik[side]
                     if use_measured_reference[side]:
                         ik = ik.with_reference(q)
                     settled[side] = ik.validate_seed(q, label=label)
@@ -708,7 +694,14 @@ class FlexivWujiDualArm(FlexivDualArm):
                 for side, ik in solvers.items():
                     self._ik_reference_joints[side] = ik.reference_q.copy()
                     setattr(self, f"_cached_{side}_pose7", poses[side])
-                self._reset_servo_targets_from_cached()
+                if config.arm_control_version == 7:
+                    if self._cartesian_session:
+                        for side in SIDES:
+                            self._enable_cartesian_teleop(side, getattr(self, f"_{side}_robot"), settled[side])
+                    self._refresh_cached_poses()
+                    self._start_cartesian_servo_thread()
+                else:
+                    self._reset_servo_targets_from_cached()
                 self._prev_observation = None
             except BaseException:
                 if self.is_connected:
@@ -723,6 +716,9 @@ class FlexivWujiDualArm(FlexivDualArm):
         self, target_left: np.ndarray, target_right: np.ndarray, *,
         target_velocities: tuple[list[float], list[float]] | None = None,
     ) -> None:
+        if self._cartesian_session and not self.config.debug:
+            super()._send_cartesian_pose_targets(target_left, target_right, target_velocities=target_velocities)
+            return
         if not self.config.debug:
             raise RuntimeError("Flexiv+Wuji hardware only accepts constrained joint impedance targets")
 
@@ -734,32 +730,31 @@ class FlexivWujiDualArm(FlexivDualArm):
         robot = getattr(self, f"_{side}_robot")
         lock = getattr(self, f"_{side}_robot_lock")
         config = self.config
-        ik = self._ik[side]
         max_velocity = self._joint_velocity_limits[side]
         if home:
-            q = ik.validate_joint_limits(q, label=f"{side} Flexiv Home target")
+            q = self._position_limits(side).validate_joint_limits(q, label=f"{side} Flexiv Home target")
             max_velocity = np.minimum(max_velocity, config.home_joint_max_vel)
             max_acceleration = [config.home_joint_max_acc] * 7
             if home_limits is not None:
                 max_velocity, planned_acceleration = home_limits
                 max_acceleration = planned_acceleration.tolist()
         else:
+            ik = self._ik[side]
             q = ik.validate_seed(q, label=f"{side} Flexiv joint target")
+            step_limit, lead_limit, velocity_limit, acceleration_limit = config.teleop_joint_limits()
             previous = self._active_joint_targets[side]
-            if np.any(np.abs(q - previous) > TELEOP_MAX_JOINT_STEP_RAD + 1e-9):
+            if np.any(np.abs(q - previous) > step_limit + 1e-9):
                 logger.debug("[FLEXIV] %s joint target exceeds the per-command step", side)
                 return False
-            max_velocity = np.minimum(max_velocity, TELEOP_MAX_JOINT_VELOCITY_RAD_S)
-            if config.arm_control_version < 3 and config.joint_max_velocity_rad_s is not None:
-                max_velocity = np.minimum(max_velocity, config.joint_max_velocity_rad_s)
-            max_acceleration = [min(config.joint_max_acceleration_rad_s2, TELEOP_MAX_JOINT_ACCELERATION_RAD_S2)] * 7
+            max_velocity = np.minimum(max_velocity, velocity_limit)
+            max_acceleration = [acceleration_limit] * 7
         with lock:
             if (not robot.connected() or not robot.operational()
                     or robot.mode() != self._flexivrdk.Mode.NRT_JOINT_IMPEDANCE):
                 raise RuntimeError(f"{side} Flexiv arm stopped accepting joint impedance targets")
             if not home:
                 feedback = ik.validate_joint_feedback(robot.states().q, label=f"{side} Flexiv command feedback")
-                if np.any(np.abs(q - feedback) > TELEOP_MAX_TARGET_LEAD_RAD):
+                if np.any(np.abs(q - feedback) > lead_limit):
                     logger.debug("[FLEXIV] %s joint target is too far ahead of encoder feedback", side)
                     return False
             robot.SendJointPosition(
@@ -817,6 +812,12 @@ class FlexivWujiDualArm(FlexivDualArm):
     ) -> dict[str, Any]:
         """Keep the TCP paired with the tracked controller across rejected IK targets."""
         with self._command_lock:
+            if self.config.arm_control_version == 7:
+                requested = dict(action)
+                for side, keys in _EE_DELTA_KEYS.items():
+                    if reference_ids[side] is None:
+                        requested.update(dict.fromkeys(keys, 0.0))
+                return self.send_action(requested)
             pending = self._unaccepted_teleop_deltas
             requested = dict(action)
             next_pending = {}
@@ -862,12 +863,15 @@ class FlexivWujiDualArm(FlexivDualArm):
                 raise ValueError(f"Missing Flexiv+Wuji action channel {exc.args[0]}") from exc
             sent = dict(zip(keys, map(float, values)))
             try:
+                self._check_cartesian_servo_error()
                 prepared = {
                     side: self._hands[side].prepare_action([sent[key] for key in _joint_keys(side)])
                     for side in SIDES
                 }
-                if self.config.debug:
+                if self.config.debug or self._cartesian_session:
                     self._send_cartesian_delta(sent)
+                elif self.config.arm_control_version == 7:
+                    raise RuntimeError("Flexiv+Wuji V7 motion requires the native Cartesian servo")
                 else:
                     self._send_impedance_deltas(sent)
                 for side in SIDES:

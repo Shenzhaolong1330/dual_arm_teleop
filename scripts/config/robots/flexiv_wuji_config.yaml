@@ -1,3 +1,5 @@
+controller_response_config: flexiv_controller_response.yaml
+
 teleop:
   control_mode: oculus
   dual_arm: true
@@ -25,6 +27,8 @@ robot:
   left_hand_serial: WH2JA01260810003
   right_hand_serial: WH2KA01260904021
   hand_publish_fps: 200.0
+  hand_jump_threshold_rad: 0.50  # Largest change on any finger joint, about 29 degrees.
+  hand_jump_duration_sec: 0.20
   # Zero Home in SDK firmware joint order, radians.
   left_hand_home_joints: [0.0, 0.0, 0.0, 0.0,
                           0.0, 0.0, 0.0, 0.0,
@@ -36,13 +40,16 @@ robot:
                            0.0, 0.0, 0.0, 0.0,
                            0.0, 0.0, 0.0, 0.0,
                            0.0, 0.0, 0.0, 0.0]
-  hand_home_speed_rad_s: 0.60
+  hand_home_speed_rad_s: 0.36
   hand_home_tolerance_rad: 0.05
   hand_home_timeout_sec: 15.0
   use_gripper: false
   observation_pose_frame: world
-  left_base_pose_in_world: [0, 0.30, 0, 1, 0, 0, 0]
-  right_base_pose_in_world: [0, -0.30, 0, 1, 0, 0, 0]
+  # Station origin is the midpoint between the mounting centers. +X forward, +Y left, +Z up.
+  # [x, y, z, qw, qx, qy, qz] in metres; outward roll is -45° left and +45° right.
+  left_base_pose_in_world: [0, 0.16, 0, 0.9238795325112867, -0.3826834323650898, 0, 0]
+  right_base_pose_in_world: [0, -0.16, 0, 0.9238795325112867, 0.3826834323650898, 0, 0]
+  rdk_world_aligned_with_station: true
   left_mount_yaw_deg: 0
   right_mount_yaw_deg: 0
   switch_tool_on_connect: false
@@ -51,25 +58,22 @@ robot:
   clear_fault_on_connect: false
   go_home_on_connect: false
   reset_go_home: true
-  # Calibrated Home in radians. The left arm keeps its elbow swivel and mirrors the installed right hand.
-  # The wuji_rs TCPs are mirrored at [0.7632, ±0.2505, 0.3115] m in the station frame.
-  left_home_joints: [0.6182926341, -0.7581899451, -0.5690024934, 1.8755805226, -1.7704602649, 0.3968407749, 0.1580472695]
-  right_home_joints: [-0.3739991751, -0.8568345921, 0.2317405403, 1.3226556198, 1.7378737384, 0.2982666624, -1.2756655585]
-  home_joint_max_vel: 0.5
+  # Splayed-station Home in radians. Left and right J5 have equal limit margins.
+  # Right J7 compensates for the hand's +90° flange clocking.
+  left_home_joints: [0.3223244507, -0.9027890940, -0.2354170630, 1.7216339783, -1.2566370614, 1.0152820272, 1.3979908661]
+  right_home_joints: [0.1101960757, -0.9220467459, -0.2331867174, 1.3226328304, 1.2566370614, 0.7196617234, -2.5075554356]
+  home_joint_max_vel: 0.30
   home_joint_max_acc: 2.0
+  arm_control_version: 7
   ik_previous_weight: 0.02
   ik_reference_weight: 0.002
   ik_home_nullspace_max_step_rad: 0.005
   ik_position_tolerance_m: 0.001
   ik_orientation_tolerance_rad: 0.015
-  # Match the X-Embodiment Flexiv TCP input caps.
-  max_cartesian_delta: 0.02
-  max_rotation_delta: 0.04
   joint_impedance_stiffness_scale: 0.75
   joint_impedance_damping_ratio: 0.7
-  # Required maximum acceleration argument to RDK SendJointPosition (rad/s²).
-  joint_max_acceleration_rad_s2: 2.0
-  use_cartesian_servo_thread: false
+  use_cartesian_servo_thread: true
+  send_arms_parallel: true
   action_debug: false
 
 cameras:

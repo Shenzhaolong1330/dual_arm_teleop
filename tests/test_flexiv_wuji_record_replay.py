@@ -1,26 +1,37 @@
 """Keep the new embodiment's recorded labels usable by the real replay entry point."""
 
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
 from lerobot.datasets.utils import build_dataset_frame, hw_to_dataset_features, write_info
 from robots import create_robot, create_robot_config
-from robots.dual_arm_schema import command_target_action, recording_semantics
+from robots.dual_arm_schema import DEX_IK_EPISODE_ANCHORS, command_target_action, recording_semantics
 from scripts.core import run_replay
 from scripts.core.run_record import RecordConfig, _default_scripts_dir, _load_record_cfg_yaml
 
 ROBOT_TYPE = "flexiv_wuji_dual_arm"
 
 
-@pytest.mark.parametrize("version", [1, 2, 3, 4, 5])
+@pytest.mark.parametrize("version", [1, 2, 3, 4, 5, 6, 7])
 def test_flexiv_wuji_episode_round_trip(tmp_path, monkeypatch, version):
-    legacy = dict(ik_joint_window_rad=0.35, ik_max_joint_step_rad=0.015,
+    limits = dict(ik_joint_window_rad=0.35, ik_max_joint_step_rad=0.015,
                   joint_max_velocity_rad_s=0.35, joint_max_acceleration_rad_s2=0.6 if version < 3 else 2.0,
                   max_cartesian_delta=0.012, max_rotation_delta=0.04)
+    if version == 6:
+        limits.update(
+            ik_max_joint_step_rad=0.027, joint_max_target_lead_rad=0.065,
+            joint_max_velocity_rad_s=0.62, joint_max_acceleration_rad_s2=1.7,
+            max_rotation_delta=0.05,
+        )
+    if version == 7:
+        limits.update(hand_jump_threshold_rad=0.28, hand_jump_duration_sec=0.32, hand_publish_fps=180.)
     config = create_robot_config(
         ROBOT_TYPE, debug=True, arm_control_version=version,
-        ik_home_nullspace_max_step_rad=0.008, **legacy,
+        use_cartesian_servo_thread=version == 7, cartesian_servo_alpha=0.62,
+        ik_home_nullspace_max_step_rad=0.008, **limits,
     )
     robot = create_robot(ROBOT_TYPE, config)
     assert len(robot.action_features) == len(robot.observation_features) == 52
@@ -37,9 +48,9 @@ def test_flexiv_wuji_episode_round_trip(tmp_path, monkeypatch, version):
     dataset.meta.info.update(recording_semantics(features, config))
     if version < 3:
         dataset.meta.info["dex_arm_control"]["hand_max_joint_speed_rad_s"] = 2.0
-    else:
+    elif version < 6:
         assert "ik_max_joint_step_rad" not in dataset.meta.info["dex_arm_control"]
-    assert ("ik_home_nullspace_max_step_rad" in dataset.meta.info["dex_arm_control"]) == (version >= 4)
+    assert ("ik_home_nullspace_max_step_rad" in dataset.meta.info["dex_arm_control"]) == (4 <= version <= 6)
     write_info(dataset.meta.info, dataset.root)
 
     robot.connect()
@@ -92,11 +103,21 @@ def test_flexiv_wuji_episode_round_trip(tmp_path, monkeypatch, version):
     run_replay.run_replay(replay)
     result = instances[-1]
     assert result.config.arm_control_version == version
-    if version >= 4:
+    if 4 <= version <= 6:
         assert result.config.ik_home_nullspace_max_step_rad == pytest.approx(0.008)
     if version >= 5:
         assert result.config.max_cartesian_delta == pytest.approx(0.012)
-        assert result.config.max_rotation_delta == pytest.approx(0.04)
+        assert result.config.max_rotation_delta == pytest.approx(config.max_rotation_delta)
+    if version == 6:
+        assert result.config.teleop_joint_limits() == config.teleop_joint_limits()
+    assert result.config.use_cartesian_servo_thread == (version == 7)
+    if version == 7:
+        assert result.config.cartesian_servo_alpha == config.cartesian_servo_alpha
+        assert result.config.hand_jump_threshold_rad == 0.28
+        assert result.config.hand_jump_duration_sec == 0.32
+        assert result.config.hand_publish_fps == 180.
+    else:
+        assert result.config.hand_jump_threshold_rad is None
     result.connect()
     observed = result.get_observation()
     result.disconnect()
@@ -105,6 +126,68 @@ def test_flexiv_wuji_episode_round_trip(tmp_path, monkeypatch, version):
     persisted = LeRobotDataset(repo_id, root=root)
     assert np.allclose([row["action"] for row in persisted.hf_dataset], labels)
     assert run_replay._read_ik_episode_anchor(persisted.meta.info, 0) == (ik_seed, ik_seed)
+
+
+@pytest.mark.parametrize("outcome", ["success", "skip_finish_reset", "limited", "start_mismatch"])
+def test_hardware_replay_homes_around_successful_playback(monkeypatch, outcome):
+    config = create_robot_config(ROBOT_TYPE, debug=False)
+    template = create_robot(ROBOT_TYPE, config)
+    features = {
+        **hw_to_dataset_features(template.action_features, "action"),
+        **hw_to_dataset_features(template.observation_features, "observation"),
+    }
+    action = dict.fromkeys(template.action_features, 0.0)
+    action["right_delta_ee_pose.x"] = 0.003
+    anchor = {"left": [0.0] * 7, "right": [0.0] * 7}
+    info = {
+        **recording_semantics(features, config),
+        DEX_IK_EPISODE_ANCHORS: {"0": {"initial_q_rad": anchor, "reference_q_rad": anchor}},
+    }
+    dataset = SimpleNamespace(
+        fps=30, features=features, meta=SimpleNamespace(info=info, robot_type=ROBOT_TYPE),
+        hf_dataset={"episode_index": [0, 0, 0], **{i: {"action": list(action.values())} for i in range(3)}},
+    )
+    calls = []
+
+    def send_action(requested):
+        calls.append("send")
+        sent = dict(requested)
+        if outcome == "limited" and calls.count("send") == 2:
+            sent["right_delta_ee_pose.x"] = 0.0
+        return sent
+
+    def check_start(*args):
+        calls.append("check_start")
+        if outcome == "start_mismatch":
+            raise ValueError("Recorded starting pose differs from Home")
+
+    monkeypatch.setattr(run_replay, "LeRobotDataset", lambda *args, **kwargs: dataset)
+    monkeypatch.setattr(run_replay, "_check_dex_replay_start", check_start)
+    monkeypatch.setattr(run_replay, "log_say", lambda *args: None)
+    monkeypatch.setattr(run_replay, "busy_wait", lambda *args: None)
+    monkeypatch.setattr(run_replay, "create_robot", lambda *args: SimpleNamespace(
+        name=ROBOT_TYPE, action_features=template.action_features, observation_features=template.observation_features,
+        connect=lambda: calls.append("connect"), disconnect=lambda: calls.append("disconnect"),
+        go_home=lambda: calls.append("home"), send_action=send_action,
+        wait_for_hand_targets=lambda: calls.append("wait_hands"),
+    ))
+    replay = run_replay.ReplayConfig({
+        "dataset_name": "local/guarded-wuji-test", "robot_type": ROBOT_TYPE, "robot": {}, "debug": False,
+        "reset_on_finish": outcome != "skip_finish_reset",
+    })
+    start = ["connect", "home", "check_start"]
+    if outcome == "limited":
+        with pytest.raises(RuntimeError, match="replay stopped at frame 1"):
+            run_replay.run_replay(replay)
+        assert calls == [*start, "send", "send", "disconnect"]
+    elif outcome == "start_mismatch":
+        with pytest.raises(ValueError, match="starting pose differs"):
+            run_replay.run_replay(replay)
+        assert calls == [*start, "disconnect"]
+    else:
+        run_replay.run_replay(replay)
+        finish = ["home"] if outcome == "success" else []
+        assert calls == [*start, "send", "send", "send", "wait_hands", *finish, "disconnect"]
 
 
 def test_flexiv_wuji_station_does_not_mirror_or_require_cameras():
@@ -378,6 +461,44 @@ def test_record_saves_per_episode_arm_anchor_for_live_replay():
     wrong = SimpleNamespace(get_arm_joint_positions=lambda: {"left": [1] * 7, "right": [1] * 7})
     with pytest.raises(ValueError, match="joint configuration differs"):
         run_replay._check_dex_replay_start(wrong, None, 0, initial)
+
+
+@pytest.mark.parametrize("version", [6, 7])
+def test_live_replay_reads_joint_anchor_in_the_active_arm_mode(monkeypatch, version):
+    config = create_robot_config(
+        ROBOT_TYPE, debug=False, arm_control_version=version, use_cartesian_servo_thread=version == 7,
+    )
+    robot = create_robot(ROBOT_TYPE, config)
+    robot.is_connected = True
+    names = list(robot.observation_features)
+    dataset = SimpleNamespace(
+        features={"observation.state": {"names": names}},
+        hf_dataset=[{"observation.state": np.zeros(len(names))}],
+    )
+    robot._flexivrdk = SimpleNamespace(Mode=SimpleNamespace(
+        NRT_CARTESIAN_MOTION_FORCE="cartesian", NRT_JOINT_IMPEDANCE="joint",
+    ))
+    anchor = {"left": [0.1] * 7, "right": [-0.1] * 7}
+    feedback = dict(anchor)
+    modes = {side: "cartesian" if version == 7 else "joint" for side in anchor}
+    for side in anchor:
+        setattr(robot, f"_{side}_robot", SimpleNamespace(
+            connected=lambda: True, operational=lambda: True,
+            mode=lambda side=side: modes[side], states=lambda side=side: SimpleNamespace(q=feedback[side]),
+        ))
+    rebases = []
+    monkeypatch.setattr(robot, "rebase_action_origin", lambda: rebases.append(True))
+    monkeypatch.setattr(robot, "get_observation", lambda: dict.fromkeys(names, 0.0))
+
+    run_replay._check_dex_replay_start(robot, dataset, 0, anchor)
+
+    feedback["left"] = [0.13] * 7
+    with pytest.raises(ValueError, match="left replay start joint configuration differs"):
+        run_replay._check_dex_replay_start(robot, dataset, 0, anchor)
+    modes["left"] = "idle"
+    with pytest.raises(RuntimeError, match="left Flexiv arm is not ready"):
+        run_replay._check_dex_replay_start(robot, dataset, 0, anchor)
+    assert rebases == [True]
 
 
 def test_flexiv_wuji_recording_reset_homes_arms_and_hands():

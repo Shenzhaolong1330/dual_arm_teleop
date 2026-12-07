@@ -230,3 +230,26 @@ def test_pedal_forwards_current_glove_target_even_when_capture_slows(monkeypatch
         teleop=teleop, foot_pedal=pedal, control_time_s=3 / 30,
     )
     assert [call.args[0][joint] for call in robot.send_action.call_args_list] == targets
+
+
+def test_pedal_release_cancels_long_hand_transition_before_new_reference(monkeypatch):
+    joint = "left_hand_joint_00"
+    pedal = SimpleNamespace(enabled=True, generation=1)
+    pedal_polls = iter([(True, 1), (True, 1), (True, 1), (False, 1), (True, 2), (True, 2)])
+    motion = []
+
+    def poll():
+        pedal.enabled, pedal.generation = next(pedal_polls)
+
+    pedal.poll = poll
+    robot = SimpleNamespace(get_observation=lambda: {joint: 0.0},
+                            pause_hand_motion=lambda: motion.append("pause"),
+                            send_action=lambda action: motion.append(action[joint]))
+    teleop = SimpleNamespace(get_action=Mock(side_effect=[{joint: 1.0}, {joint: -1.0}, {joint: 0.5}]),
+                             reset_motion_reference=lambda: motion.append("reference"))
+    monkeypatch.setattr(recording, "busy_wait", lambda _: None)
+    recording.record_loop_with_recorded_resets(
+        robot, {"exit_early": False}, 30, lambda pair: pair[0], lambda pair: pair[0], dict,
+        teleop=teleop, foot_pedal=pedal, control_time_s=2 / 30,
+    )
+    assert motion == ["pause", "reference", 1.0, "pause", "pause", "reference", 0.5]

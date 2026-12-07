@@ -201,11 +201,21 @@ def recording_semantics(features, robot_config=None, teleop_config=None) -> dict
             "world_convention": "base_midpoint_x_forward_y_left_z_up_v1",
             "episode_anchor": "measured_state_at_rebase",
         }
+        threshold = getattr(robot_config, "hand_jump_threshold_rad", None)
+        if threshold is not None:
+            info["dex_hand_semantics"]["jump_transition"] = {
+                "threshold_rad": threshold,
+                "duration_sec": robot_config.hand_jump_duration_sec,
+                "publish_hz": robot_config.hand_publish_fps,
+            }
     if hand_keys and hasattr(robot_config, "arm_control_version"):
+        native_cartesian = robot_config.arm_control_version == 7
         info["dex_arm_control"] = {
             "version": robot_config.arm_control_version,
-            "mode": "offline_simulation" if robot_config.debug else "rdk_nrt_joint_impedance",
-            "ee_command": "accepted_ik_input_delta" if not robot_config.debug else "cartesian_target_delta",
+            "mode": "offline_simulation" if robot_config.debug else (
+                "rdk_nrt_cartesian" if native_cartesian else "rdk_nrt_joint_impedance"
+            ),
+            "ee_command": "cartesian_target_delta" if robot_config.debug or native_cartesian else "accepted_ik_input_delta",
             "ik_previous_weight": robot_config.ik_previous_weight,
             "ik_reference_weight": robot_config.ik_reference_weight,
             "ik_position_tolerance_m": robot_config.ik_position_tolerance_m,
@@ -217,13 +227,25 @@ def recording_semantics(features, robot_config=None, teleop_config=None) -> dict
             "left_tool_name": robot_config.left_tool_name,
             "right_tool_name": robot_config.right_tool_name,
         }
-        if robot_config.arm_control_version >= 4:
+        if 4 <= robot_config.arm_control_version <= 6:
             info["dex_arm_control"]["ik_home_nullspace_max_step_rad"] = robot_config.ik_home_nullspace_max_step_rad
-        if robot_config.arm_control_version >= 5:
+        if robot_config.arm_control_version in (5, 6):
             info["dex_arm_control"].update(
                 max_cartesian_delta_m=robot_config.max_cartesian_delta,
                 max_rotation_delta_rad=robot_config.max_rotation_delta,
             )
+        if robot_config.arm_control_version == 6:
+            info["dex_arm_control"].update(
+                ik_max_joint_step_rad=robot_config.ik_max_joint_step_rad,
+                joint_max_target_lead_rad=robot_config.joint_max_target_lead_rad,
+                joint_max_velocity_rad_s=robot_config.joint_max_velocity_rad_s,
+            )
+        if native_cartesian:
+            from robots.dual_flexiv_wuji.config_flexiv_wuji import CARTESIAN_TELEOP_FIELDS
+
+            info["dex_arm_control"]["cartesian_response"] = {
+                key: getattr(robot_config, key) for key in CARTESIAN_TELEOP_FIELDS
+            }
         if robot_config.arm_control_version < 3:
             window = robot_config.ik_joint_window_rad
             if window is not None:

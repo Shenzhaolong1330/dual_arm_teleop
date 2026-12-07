@@ -207,7 +207,10 @@ def _load_robot_detail_cfg(
             f"Robot config is missing required section(s) {missing}: {das_config_path}"
         )
     details = {key: copy.deepcopy(detail_cfg[key]) for key in ROBOT_DETAIL_CONFIG_KEYS}
-    if robot_type != "flexiv_dual_arm" or run_mode not in (RUN_MODE_RECORD, RUN_MODE_POLICY):
+    uses_flexiv_response = robot_type == "flexiv_dual_arm" or (
+        robot_type == "flexiv_wuji_dual_arm" and details["robot"].get("arm_control_version") == 7
+    )
+    if not uses_flexiv_response or run_mode not in (RUN_MODE_RECORD, RUN_MODE_POLICY):
         return details
     if run_mode == RUN_MODE_RECORD and (
         "controller_response_config" not in detail_cfg and "controller_response" not in detail_cfg
@@ -1854,6 +1857,7 @@ def record_loop_with_recorded_resets(
     timestamp = 0.0
     start_episode_t = time.perf_counter()
     pedal_generation = None
+    pause_hands = getattr(robot, "pause_hand_motion", None) if foot_pedal is not None else None
     trace_keys = ()
     if hand_trace is not None and dataset is not None and teleop is not None and policy is None:
         trace_keys = dex_hand_action_keys(dataset.features)
@@ -1863,9 +1867,16 @@ def record_loop_with_recorded_resets(
 
         if events["exit_early"]:
             events["exit_early"] = False
+            if pause_hands is not None:
+                pause_hands()
             break
         if foot_pedal is not None:
-            if _foot_episode_boundary(foot_pedal, events):
+            at_boundary = _foot_episode_boundary(foot_pedal, events)
+            if pause_hands is not None and (
+                at_boundary or not foot_pedal.enabled or pedal_generation != foot_pedal.generation
+            ):
+                pause_hands()
+            if at_boundary:
                 break
             if not foot_pedal.enabled:
                 if display_data and robot.cameras:
@@ -1926,7 +1937,12 @@ def record_loop_with_recorded_resets(
 
         if foot_pedal is not None:
             # Input/observation processing can outlast a pedal transition.
-            if _foot_episode_boundary(foot_pedal, events):
+            at_boundary = _foot_episode_boundary(foot_pedal, events)
+            if pause_hands is not None and (
+                at_boundary or not foot_pedal.enabled or pedal_generation != foot_pedal.generation
+            ):
+                pause_hands()
+            if at_boundary:
                 break
             if not foot_pedal.enabled or foot_pedal.generation != pedal_generation:
                 busy_wait(1 / fps - (time.perf_counter() - start_loop_t))
@@ -2144,13 +2160,14 @@ def run_record(record_cfg: RecordConfig):
             **record_cfg.robot_extra_config,
         }
         resume_info = load_info(dataset_root) if record_cfg.resume else None
-        if is_dex and resume_info is not None and "arm_control_version" not in robot_config_kwargs:
+        if is_dex and resume_info is not None:
             apply_recorded_wuji_control(robot_config_kwargs, resume_info)
         robot_config = create_robot_config(
             record_cfg.robot_type,
             **robot_config_kwargs,
         )
-        if record_cfg.robot_type == "flexiv_dual_arm":
+        if (record_cfg.robot_type == "flexiv_dual_arm"
+                or (is_dex and robot_config.arm_control_version == 7)):
             _, _, linear_acc, angular_acc = robot_config.rdk_cartesian_limits
             logging.info(
                 "[FLEXIV] controller_response=%s mode=%s alpha=%.3f "
@@ -2718,7 +2735,9 @@ def main(argv: list[str] | None = None):
         action_names = action_feature_names(use_gripper=record_cfg.use_gripper)
         state_names = observation_state_feature_names(use_gripper=record_cfg.use_gripper)
         if record_cfg.robot_type == "flexiv_wuji_dual_arm":
-            config = create_robot_config(record_cfg.robot_type, **record_cfg.robot_extra_config)
+            config = create_robot_config(
+                record_cfg.robot_type, **{"debug": record_cfg.debug, **record_cfg.robot_extra_config},
+            )
             adapter = create_robot(record_cfg.robot_type, config)
             action_names = list(adapter.action_features)
             state_names = list(adapter.observation_features)
