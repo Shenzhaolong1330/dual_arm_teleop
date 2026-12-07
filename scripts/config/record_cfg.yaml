@@ -77,12 +77,12 @@ record:
     push_to_hub: false # whether to push the dataset to your HuggingFace repo after recording
 
 replay:
-  dataset_name: "nero_dual_arm/X_embodiment_snack_exp_20261112_v02"
-  episode_idx: 0 # episode index to replay
+  dataset_name: "flexiv_wuji_dual_arm/test_20261207_v34"
+  episode_idx: 1 # episode index to replay
   reset_on_finish: true # replay结束后回home
   disconnect_on_finish: false # 默认不断开，避免触发server stop/e-stop
   robot_type: *robot_type
 
 visualize:
-  dataset_name: "nero_dual_arm/X_embodiment_snack_20261112_v01"
-  episode_index: 0 # episode index to visualize
+  dataset_name: "flexiv_wuji_dual_arm/test_20261207_v34"
+  episode_index: 1 # episode index to visualize
