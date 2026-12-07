@@ -7,9 +7,35 @@ from typing import Any, Mapping
 
 
 CROSS_EMBODIMENT_PROFILE = "cross_embodiment_v1"
+WUJI_FUSION_PROFILE = "flexiv_wuji_touch_optical_v5"
+_TRACKING_POSE_PARAMETERS = {
+    "action_smoothing_method": "tracking_pose_lpf",
+    "action_smoothing_min_cutoff": 5.0,
+    "action_missing_hold_frames": 0,
+    "action_deadband_translation": 0.0,
+    "action_deadband_rotation": 0.0,
+    "action_spike_translation": None,
+    "action_spike_rotation": None,
+}
 _PROFILE_OVERRIDES = {
     CROSS_EMBODIMENT_PROFILE: {},
     "flexiv_responsive_v1": {"action_smoothing_min_cutoff": 5.0},
+    "flexiv_wuji_responsive_v2": {
+        "action_smoothing_method": "pose_lpf",
+        "action_smoothing_min_cutoff": 10.0,
+        "action_missing_hold_frames": 0,
+    },
+    "flexiv_wuji_responsive_v3": {
+        "action_smoothing_method": "pose_lpf",
+        "action_smoothing_min_cutoff": 10.0,
+        "action_missing_hold_frames": 0,
+        "action_deadband_translation": 0.0,
+        "action_deadband_rotation": 0.0,
+        "action_spike_translation": None,
+        "action_spike_rotation": None,
+    },
+    "flexiv_wuji_tracking_v4": _TRACKING_POSE_PARAMETERS,
+    WUJI_FUSION_PROFILE: _TRACKING_POSE_PARAMETERS,
     "flexiv_slow_v1": {"action_smoothing_min_cutoff": 0.435},
 }
 _PARAMETERS = {

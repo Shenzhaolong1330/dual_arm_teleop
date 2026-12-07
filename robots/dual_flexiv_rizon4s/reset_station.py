@@ -9,16 +9,19 @@ from __future__ import annotations
 import argparse
 import copy
 import json
-from pathlib import Path
+import os
+import sys
 import tempfile
+from pathlib import Path
 
 import yaml
 
 
-def build_reset_config(source: Path) -> dict:
+def build_reset_config(source: Path, *, config: dict | None = None) -> dict:
     from scripts.core import reset_robot as shared_reset
 
-    config = yaml.safe_load(source.read_text())
+    if config is None:
+        config = yaml.safe_load(source.read_text())
     if "record" not in config:
         config = {"record": {"robot_type": "flexiv_dual_arm", "robot": config["robot"]}}
     config = copy.deepcopy(config)
@@ -37,7 +40,7 @@ def build_reset_config(source: Path) -> dict:
         robot = dict(detail.get("record", detail)["robot"])
         robot.update(record.get("robot") or {})
     else:
-        robot = dict(record.get("robot") or shared_reset._load_robot_cfg_from_das(robot_type))
+        robot = {**shared_reset._load_robot_cfg_from_das(robot_type), **(record.get("robot") or {})}
 
     needs_gn01_init = bool(robot.get("use_gripper")) and any(
         robot.get(f"{side}_gripper_name") == "Flexiv-GN01" for side in ("left", "right")
@@ -58,8 +61,34 @@ def build_reset_config(source: Path) -> dict:
 def main(argv: list[str] | None = None):
     from robots import create_robot_config
     from scripts.core import reset_robot as shared_reset
+    from scripts.core.robot_selection import add_selection_arguments, load_session_config
+
+    # Resolve the station first so Dex can use the checkout's CLI with the
+    # original config path and its adjacent station overrides.
+    selector = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    add_selection_arguments(selector)
+    selector.add_argument("--config", "--config-path", type=Path, default=shared_reset._default_record_cfg_path())
+    selection, _ = selector.parse_known_args(argv)
+    source = selection.config.expanduser().resolve()
+    loaded = yaml.safe_load(source.read_text())
+    session = None
+    if isinstance(loaded, dict) and "record" in loaded:
+        session = load_session_config(
+            source, robot_type=selection.robot_type, station_path=selection.station_config,
+            use_station=not selection.no_station_config,
+        )
+        if session["record"].get("robot_type") == "flexiv_wuji_dual_arm":
+            # The installed entrypoint is a symlink in the station's bin directory.
+            station_root = Path(os.environ.get("FLEXIV_STATION_ROOT") or Path(__file__).absolute().parents[1])
+            runtime = station_root / "dex-sdk-py310" / "runtime"
+            if runtime.is_dir():
+                sys.path.insert(0, str(runtime))
+            os.environ.setdefault("WUJI_TELEMETRY_DISABLE", "1")
+            shared_reset.main(argv)
+            return
 
     parser = argparse.ArgumentParser(description="Reset the robot selected by the current recording config.")
+    add_selection_arguments(parser)
     parser.add_argument(
         "--config", "--config-path", type=Path,
         default=shared_reset._default_record_cfg_path(),
@@ -68,7 +97,7 @@ def main(argv: list[str] | None = None):
     parser.add_argument("--dry-run", action="store_true", help="Show config without connecting hardware.")
     args = parser.parse_args(argv)
     source = args.config.expanduser().resolve()
-    config = build_reset_config(source)
+    config = build_reset_config(source, config=session)
     record = config["record"]
     robot_type = record["robot_type"]
     robot = record.get("robot") or shared_reset._load_robot_cfg_from_das(robot_type)
@@ -94,7 +123,7 @@ def main(argv: list[str] | None = None):
     with tempfile.TemporaryDirectory(prefix="flexiv-reset-") as folder:
         path = Path(folder) / "reset.yaml"
         path.write_text(yaml.safe_dump(config, sort_keys=False))
-        shared_reset.main(["--config", str(path)])
+        shared_reset.main(["--config", str(path), "--no-station-config"])
 
 
 if __name__ == "__main__":

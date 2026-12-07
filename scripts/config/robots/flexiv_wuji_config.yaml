@@ -5,50 +5,78 @@ teleop:
     ip: null
     use_gripper: false
     mirror_teleop: false
-    processing_profile: cross_embodiment_v1
+    processing_profile: flexiv_wuji_tracking_v4
     visualize_placo: false
     left_channel_signs: [1, 1, 1, -1, -1, 1]
     right_channel_signs: [1, 1, 1, -1, -1, 1]
   manus_config:
-    left_glove_id: null
-    right_glove_id: null
+    left_glove_id: "0x1834B508"
+    right_glove_id: "0xF4207F95"
     max_frame_age_s: 0.25
 
 robot:
   left_robot_sn: Rizon4s-063334
   right_robot_sn: Rizon4s-063425
+  left_tool_name: "wuji_rs"
+  right_tool_name: "wuji_rs"
   network_interface_whitelist: [192.168.2.33]
   left_hand_address: "192.168.2.211"
   right_hand_address: "192.168.2.212"
   left_hand_serial: WH2JA01260810003
   right_hand_serial: WH2KA01260904021
-  hand_max_joint_speed_rad_s: 1.0
+  hand_publish_fps: 200.0
+  # Zero Home in SDK firmware joint order, radians.
+  left_hand_home_joints: [0.0, 0.0, 0.0, 0.0,
+                          0.0, 0.0, 0.0, 0.0,
+                          0.0, 0.0, 0.0, 0.0,
+                          0.0, 0.0, 0.0, 0.0,
+                          0.0, 0.0, 0.0, 0.0]
+  right_hand_home_joints: [0.0, 0.0, 0.0, 0.0,
+                           0.0, 0.0, 0.0, 0.0,
+                           0.0, 0.0, 0.0, 0.0,
+                           0.0, 0.0, 0.0, 0.0,
+                           0.0, 0.0, 0.0, 0.0]
+  hand_home_speed_rad_s: 0.60
+  hand_home_tolerance_rad: 0.05
+  hand_home_timeout_sec: 15.0
   use_gripper: false
   observation_pose_frame: world
   left_base_pose_in_world: [0, 0.30, 0, 1, 0, 0, 0]
   right_base_pose_in_world: [0, -0.30, 0, 1, 0, 0, 0]
   left_mount_yaw_deg: 0
   right_mount_yaw_deg: 0
-  left_tool_name: ""
-  right_tool_name: ""
   switch_tool_on_connect: false
+  switch_cartesian_mode_on_connect: false
   enable_on_connect: true
   clear_fault_on_connect: false
   go_home_on_connect: false
-  reset_go_home: false
-  max_cartesian_delta: 0.008
+  reset_go_home: true
+  # Calibrated Home in radians. The left arm keeps its elbow swivel and mirrors the installed right hand.
+  # The wuji_rs TCPs are mirrored at [0.7632, ±0.2505, 0.3115] m in the station frame.
+  left_home_joints: [0.6182926341, -0.7581899451, -0.5690024934, 1.8755805226, -1.7704602649, 0.3968407749, 0.1580472695]
+  right_home_joints: [-0.3739991751, -0.8568345921, 0.2317405403, 1.3226556198, 1.7378737384, 0.2982666624, -1.2756655585]
+  home_joint_max_vel: 0.5
+  home_joint_max_acc: 2.0
+  ik_previous_weight: 0.02
+  ik_reference_weight: 0.002
+  ik_home_nullspace_max_step_rad: 0.005
+  ik_position_tolerance_m: 0.001
+  ik_orientation_tolerance_rad: 0.015
+  # Match the X-Embodiment Flexiv TCP input caps.
+  max_cartesian_delta: 0.02
   max_rotation_delta: 0.04
-  cartesian_max_linear_vel: 0.15
-  cartesian_max_angular_vel: 0.35
-  cartesian_max_linear_acc: 0.5
-  cartesian_max_angular_acc: 1.0
+  joint_impedance_stiffness_scale: 0.75
+  joint_impedance_damping_ratio: 0.7
+  # Required maximum acceleration argument to RDK SendJointPosition (rad/s²).
+  joint_max_acceleration_rad_s2: 2.0
   use_cartesian_servo_thread: false
   action_debug: false
 
 cameras:
-  enabled: false
-  left_wrist_cam_serial: null
-  right_wrist_cam_serial: null
-  head_cam_serial: null
+  enabled: true
+  left_wrist_cam_serial: "346522076690"
+  right_wrist_cam_serial: "346522071325"
+  right_wrist_cam_rotation_deg: 180
+  head_cam_serial: "243322071821"
   width: 424
   height: 240

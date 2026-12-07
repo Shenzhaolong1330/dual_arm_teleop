@@ -54,13 +54,14 @@ def test_station_default_and_cli_select_only_matching_hardware(tmp_path):
 
 def test_explicit_station_and_opt_out(tmp_path):
     path = session(tmp_path)
+    base = yaml.safe_load(path.read_text())
     alternate = tmp_path / "alternate.yaml"
     alternate.write_text("default_robot_type: flexiv_dual_arm\n")
     cfg = load_session_config(path, station_path=alternate)
     assert cfg["record"]["robot_type"] == "flexiv_dual_arm"
-    assert cfg["record"]["repo_id"] == "{robot_type}/B-CARE"
+    assert cfg["record"]["repo_id"] == base["record"]["repo_id"]
     cfg = load_session_config(path, use_station=False)
-    assert cfg["record"]["robot_type"] == "franka_dual_arm"
+    assert cfg == base
     with pytest.raises(FileNotFoundError):
         load_session_config(path, station_path=tmp_path / "missing.yaml")
 
@@ -88,7 +89,9 @@ def test_record_dry_run_validates_each_body_without_hardware(tmp_path, monkeypat
     assert result["robot_type"] == robot_type
     assert result["repo_id"] == f"{robot_type}/shared_task"
     assert result["fps"] == 30
-    assert result["quest_processing"]["profile"] == "cross_embodiment_v1"
+    assert result["quest_processing"]["profile"] == (
+        "custom" if robot_type == "nero_dual_arm" else "cross_embodiment_v1"
+    )
     assert len(result["action_names"]) == len(result["observation_state_names"]) == 14
     assert result["robot"]["observation_pose_frame"] == "world"
 

@@ -18,6 +18,7 @@ from robots.dual_arm_schema import (
 )
 from .config_oculus_teleop import OculusTeleopConfig
 from .oculus.oculus_dual_arm_robot import OculusDualArmRobot
+from .processing_profiles import WUJI_FUSION_PROFILE
 
 logger = logging.getLogger(__name__)
 
@@ -81,6 +82,8 @@ class OculusTeleop(Teleoperator):
         self.oculus_robot = OculusDualArmRobot(
             ip=self.cfg.ip,
             use_gripper=self.cfg.use_gripper,
+            require_grip=self.cfg.require_grip,
+            optical_fallback=self.cfg.processing_profile == WUJI_FUSION_PROFILE,
             left_pose_scaler=self.cfg.left_pose_scaler,
             left_channel_signs=self.cfg.left_channel_signs,
             right_pose_scaler=self.cfg.right_pose_scaler,
@@ -108,6 +111,7 @@ class OculusTeleop(Teleoperator):
         logger.info(f"===== [TELEOP] {self.name} connected successfully =====")
         logger.info(f"[TELEOP] Oculus dual-arm connected at IP: {self.cfg.ip}")
         logger.info(f"[TELEOP] mirror_teleop={self.cfg.mirror_teleop}")
+        logger.info("[TELEOP] Quest grip required for arm pose: %s", self.cfg.require_grip)
         logger.info(
             "[TELEOP] output_filter deadband_translation=%s deadband_rotation=%s "
             "spike_translation=%s spike_rotation=%s",
@@ -122,10 +126,19 @@ class OculusTeleop(Teleoperator):
         if not self._is_connected:
             return
         
+        if self.oculus_robot is not None:
+            self.oculus_robot.close()
         self.oculus_robot = None
         self._is_connected = False
         logger.info(f"[INFO] ===== {self.name} disconnected =====")
     
+    def reset_motion_reference(self) -> None:
+        if self.oculus_robot is not None:
+            self.oculus_robot.reset_motion_reference()
+
+    def get_motion_reference_ids(self) -> dict[str, int | None] | None:
+        return self.oculus_robot.get_motion_reference_ids() if self.oculus_robot is not None else None
+
     def get_action(self) -> Dict[str, Any]:
         """Get the current action from the teleoperation device."""
         if not self._is_connected:

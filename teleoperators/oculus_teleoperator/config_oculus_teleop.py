@@ -15,6 +15,7 @@ class OculusTeleopConfig(TeleoperatorConfig):
     """
     control_mode: str = "oculus"
     dual_arm: bool = True
+    require_grip: bool = True
     ip: str = "192.168.110.62"
     processing_profile: str | None = None
     
@@ -48,8 +49,7 @@ class OculusTeleopConfig(TeleoperatorConfig):
     # 1.0 is linear; values below 1.0 close earlier, values above 1.0 close later.
     gripper_trigger_gamma: float = _PROCESSING_DEFAULTS["gripper_trigger_gamma"]
 
-    # Action smoothing for 6D delta pose per arm.
-    # one_euro is adaptive and usually feels more responsive than EMA for delta actions.
+    # one_euro and ema filter the delta. pose_lpf smooths the accepted poses first.
     action_smoothing_method: str = _PROCESSING_DEFAULTS["action_smoothing_method"]
     action_smoothing_alpha: float = _PROCESSING_DEFAULTS["action_smoothing_alpha"]
     action_smoothing_freq: float = _PROCESSING_DEFAULTS["action_smoothing_freq"]

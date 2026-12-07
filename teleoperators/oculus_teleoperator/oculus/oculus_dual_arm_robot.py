@@ -12,12 +12,14 @@ Mirror mode:
 """
 
 import logging
+from time import monotonic
 from typing import Dict, Optional, Sequence
 import numpy as np
 from scipy.spatial.transform import Rotation as R
 
 from .oculus_reader.oculus_reader import OculusReader
 from .robot import Robot
+from .tracking_reader import TrackingSpaceOculusReader, valid_controller_pose
 
 logger = logging.getLogger(__name__)
 
@@ -143,9 +145,11 @@ class OculusDualArmRobot(Robot):
         gripper_trigger_deadzone: float = 0.02,
         gripper_trigger_gamma: float = 1.0,
         mirror_teleop: bool = False,
+        require_grip: bool = True,
+        optical_fallback: bool = False,
     ):
-        self._oculus_reader = OculusReader(ip_address=ip)
         self._use_gripper = use_gripper
+        self._require_grip = require_grip
         self._mirror_teleop = bool(mirror_teleop)
         self._gripper_trigger_deadzone = float(np.clip(gripper_trigger_deadzone, 0.0, 0.45))
         self._gripper_trigger_gamma = self._positive_float(gripper_trigger_gamma, 1.0)
@@ -170,9 +174,9 @@ class OculusDualArmRobot(Robot):
 
         # Output smoothing state (6D delta pose for each arm)
         self._action_smoothing_method = str(action_smoothing_method).strip().lower()
-        if self._action_smoothing_method not in {"none", "ema", "one_euro"}:
+        if self._action_smoothing_method not in {"none", "ema", "one_euro", "pose_lpf", "tracking_pose_lpf"}:
             raise ValueError(
-                "action_smoothing_method must be one of: none, ema, one_euro. "
+                "action_smoothing_method must be one of: none, ema, one_euro, pose_lpf, tracking_pose_lpf. "
                 f"Got {action_smoothing_method!r}."
             )
         self._action_smoothing_alpha = float(action_smoothing_alpha)
@@ -180,6 +184,13 @@ class OculusDualArmRobot(Robot):
         self._action_smoothing_min_cutoff = self._positive_float(action_smoothing_min_cutoff, 1.2)
         self._action_smoothing_beta = max(0.0, float(action_smoothing_beta))
         self._action_smoothing_d_cutoff = self._positive_float(action_smoothing_d_cutoff, 1.0)
+        self._pose_lpf_alpha = -np.expm1(
+            -2.0 * np.pi * self._action_smoothing_min_cutoff / self._action_smoothing_freq
+        )
+        self._pose_lpf_state: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+        self._pose_lpf_updated_at: dict[str, float] = {}
+        self._reference_counts = {"left": 0, "right": 0}
+        self._reader_epochs: dict[str, int] = {}
         self._action_missing_hold_frames = max(0, int(action_missing_hold_frames))
         self._action_missing_decay = float(np.clip(action_missing_decay, 0.0, 1.0))
         self._action_deadband_translation = self._nonnegative_float(action_deadband_translation)
@@ -206,6 +217,16 @@ class OculusDualArmRobot(Robot):
         self._right_trigger_pressed = False
         self._left_gripper_release_requested = False
         self._right_gripper_release_requested = False
+
+        if self._action_smoothing_method == "tracking_pose_lpf":
+            self._oculus_reader = TrackingSpaceOculusReader(ip_address=ip, optical_fallback=optical_fallback)
+            try:
+                self._oculus_reader.wait_for_tracking()
+            except BaseException:
+                self._oculus_reader.stop()
+                raise
+        else:
+            self._oculus_reader = OculusReader(ip_address=ip)
 
     @staticmethod
     def _nonnegative_float(value: Optional[float]) -> float:
@@ -291,6 +312,9 @@ class OculusDualArmRobot(Robot):
         return smoothed
 
     def _reset_delta_filter(self, side: str) -> None:
+        if self._action_smoothing_method in ("pose_lpf", "tracking_pose_lpf"):
+            self._pose_lpf_state.pop(side, None)
+            self._pose_lpf_updated_at.pop(side, None)
         if side == "left":
             self._left_prev_transform = None
             self._left_smoothed_delta = None
@@ -301,6 +325,23 @@ class OculusDualArmRobot(Robot):
             self._right_smoothed_delta = None
             self._right_one_euro.reset()
             self._right_missing_hold_count = 0
+
+    def reset_motion_reference(self) -> None:
+        self._reset_delta_filter("left")
+        self._reset_delta_filter("right")
+
+    def get_motion_reference_ids(self) -> dict[str, int | None] | None:
+        if self._action_smoothing_method != "tracking_pose_lpf":
+            return None
+        ids = {side: count if side in self._pose_lpf_state else None
+               for side, count in self._reference_counts.items()}
+        if self._mirror_teleop:
+            return {"left": ids["right"], "right": ids["left"]}
+        return ids
+
+    def close(self):
+        if self._action_smoothing_method == "tracking_pose_lpf":
+            self._oculus_reader.stop()
 
     def _hold_missing_delta(self, side: str) -> np.ndarray:
         if side == "left":
@@ -437,6 +478,80 @@ class OculusDualArmRobot(Robot):
             scaled = delta_pose.copy()
         return scaled
 
+    def _scaled_pose_delta(
+        self, current: np.ndarray, previous: Optional[np.ndarray],
+        pose_scaler: Sequence[float], channel_signs: Sequence[int],
+    ) -> np.ndarray:
+        delta = self._compute_delta_pose(current, previous)
+        return self._apply_scaling(self._remap_delta_axes(delta), pose_scaler, channel_signs)
+
+    def _smooth_pose_delta(
+        self, side: str, current: np.ndarray,
+        pose_scaler: Sequence[float], channel_signs: Sequence[int],
+    ) -> np.ndarray:
+        """Smooth accepted absolute poses before differencing them for the robot."""
+        state = self._pose_lpf_state.get(side)
+        alpha = self._pose_lpf_alpha
+        if self._action_smoothing_method == "tracking_pose_lpf":
+            now = monotonic()
+            if state is not None:
+                dt = now - self._pose_lpf_updated_at[side]
+                alpha = -np.expm1(-2.0 * np.pi * self._action_smoothing_min_cutoff * dt)
+            self._pose_lpf_updated_at[side] = now
+        if state is None:
+            self._reference_counts[side] += 1
+            self._pose_lpf_state[side] = (current.copy(), current.copy())
+            return np.zeros(6)
+
+        target, previous = state
+        if self._action_deadband_translation or self._action_deadband_rotation:
+            # Legacy profiles compare against the accepted pose to accumulate slow motion.
+            target_delta = self._scaled_pose_delta(current, target, pose_scaler, channel_signs)
+            if np.linalg.norm(target_delta[:3]) >= self._action_deadband_translation:
+                target[:3, 3] = current[:3, 3]
+            if np.linalg.norm(target_delta[3:]) >= self._action_deadband_rotation:
+                target[:3, :3] = current[:3, :3]
+        else:
+            target = current.copy()
+
+        filtered = target.copy()
+        translation = target[:3, 3] - previous[:3, 3]
+        if np.linalg.norm(translation) > 1e-7:
+            filtered[:3, 3] = previous[:3, 3] + alpha * translation
+        rotation = R.from_matrix(target[:3, :3] @ previous[:3, :3].T).as_rotvec()
+        if np.linalg.norm(rotation) > 1e-7:
+            filtered[:3, :3] = R.from_rotvec(alpha * rotation).as_matrix() @ previous[:3, :3]
+        self._pose_lpf_state[side] = (target, filtered)
+        if np.array_equal(filtered, previous):
+            return np.zeros(6)
+        return self._scaled_pose_delta(filtered, previous, pose_scaler, channel_signs)
+
+    def _controller_delta(
+        self, side: str, transform: np.ndarray, previous: Optional[np.ndarray],
+        pose_scaler: Sequence[float], channel_signs: Sequence[int],
+    ) -> np.ndarray:
+        if self._action_smoothing_method == "tracking_pose_lpf":
+            # Tracking reader validated this world-space transform before publishing it.
+            return self._smooth_pose_delta(side, transform, pose_scaler, channel_signs)
+        smooth_pose = self._action_smoothing_method == "pose_lpf"
+        if smooth_pose and not valid_controller_pose(transform):
+            self._reset_delta_filter(side)
+            return np.zeros(6)
+        # Apply the existing jump gate to the raw delta before smoothing.
+        scaled = self._scaled_pose_delta(transform, previous, pose_scaler, channel_signs)
+        filtered, rejected = self._filter_delta_pose(side, scaled)
+        if rejected:
+            self._reset_delta_filter(side)
+        if side == "left":
+            self._left_prev_transform = transform.copy()
+        else:
+            self._right_prev_transform = transform.copy()
+        if rejected:
+            return np.zeros(6)
+        if smooth_pose:
+            return self._smooth_pose_delta(side, transform, pose_scaler, channel_signs)
+        return self._smooth_delta(side, filtered)
+
     def get_action(self) -> np.ndarray:
         """
         Return actions for both arms.
@@ -449,11 +564,20 @@ class OculusDualArmRobot(Robot):
             [left_dx, left_dy, left_dz, left_drx, left_dry, left_drz,
              right_dx, right_dy, right_dz, right_drx, right_dry, right_drz]
         """
-        transforms, buttons = self._oculus_reader.get_transformations_and_buttons()
+        if self._action_smoothing_method == "tracking_pose_lpf":
+            transforms, buttons, epochs = self._oculus_reader.get_tracking_frame()
+            for key, side in (("l", "left"), ("r", "right")):
+                if self._reader_epochs.get(key) != epochs[key]:
+                    # Tracking can disappear and return between two recording ticks.
+                    self._reset_delta_filter(side)
+            self._reader_epochs = epochs
+        else:
+            transforms, buttons = self._oculus_reader.get_transformations_and_buttons()
         
-        # Check grip buttons (both must be pressed for action)
         lg_pressed = buttons.get('LG', False)
         rg_pressed = buttons.get('RG', False)
+        left_active = lg_pressed or not self._require_grip
+        right_active = rg_pressed or not self._require_grip
         a_pressed = buttons.get('A', False)
         b_pressed = buttons.get('B', False)
         left_release_requested = bool(buttons.get('Y', False))
@@ -465,7 +589,7 @@ class OculusDualArmRobot(Robot):
         if a_pressed or b_pressed:
             # Clear clutch/filter references while an episode button is held.
             # The first frame after reset/release establishes a fresh reference.
-            lg_pressed = rg_pressed = False
+            lg_pressed = rg_pressed = left_active = right_active = False
         
         dof_per_arm = 7 if self._use_gripper else 6
         action = np.zeros(dof_per_arm * 2)
@@ -482,21 +606,15 @@ class OculusDualArmRobot(Robot):
         if 'l' in transforms:
             left_transform = transforms['l']
             
-            if lg_pressed:
-                delta_left = self._compute_delta_pose(left_transform, self._left_prev_transform)
-                delta_left = self._remap_delta_axes(delta_left)
-                scaled_left = self._apply_scaling(delta_left, self._left_pose_scaler, self._left_channel_signs)
-                filtered_left, left_spike_rejected = self._filter_delta_pose("left", scaled_left)
-                if left_spike_rejected:
-                    self._reset_delta_filter("left")
-                    left_delta_out = np.zeros(6)
-                else:
-                    left_delta_out = self._smooth_delta("left", filtered_left)
-                self._left_prev_transform = left_transform.copy()
+            if left_active:
+                left_delta_out = self._controller_delta(
+                    "left", left_transform, self._left_prev_transform,
+                    self._left_pose_scaler, self._left_channel_signs,
+                )
             else:
                 self._reset_delta_filter("left")
         else:
-            if lg_pressed:
+            if left_active:
                 left_delta_out = self._hold_missing_delta("left")
             else:
                 self._reset_delta_filter("left")
@@ -505,21 +623,15 @@ class OculusDualArmRobot(Robot):
         if 'r' in transforms:
             right_transform = transforms['r']
             
-            if rg_pressed:
-                delta_right = self._compute_delta_pose(right_transform, self._right_prev_transform)
-                delta_right = self._remap_delta_axes(delta_right)
-                scaled_right = self._apply_scaling(delta_right, self._right_pose_scaler, self._right_channel_signs)
-                filtered_right, right_spike_rejected = self._filter_delta_pose("right", scaled_right)
-                if right_spike_rejected:
-                    self._reset_delta_filter("right")
-                    right_delta_out = np.zeros(6)
-                else:
-                    right_delta_out = self._smooth_delta("right", filtered_right)
-                self._right_prev_transform = right_transform.copy()
+            if right_active:
+                right_delta_out = self._controller_delta(
+                    "right", right_transform, self._right_prev_transform,
+                    self._right_pose_scaler, self._right_channel_signs,
+                )
             else:
                 self._reset_delta_filter("right")
         else:
-            if rg_pressed:
+            if right_active:
                 right_delta_out = self._hold_missing_delta("right")
             else:
                 self._reset_delta_filter("right")

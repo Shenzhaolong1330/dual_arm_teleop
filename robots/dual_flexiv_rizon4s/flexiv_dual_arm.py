@@ -534,7 +534,7 @@ class FlexivDualArm(Robot):
         for _, call in calls:
             call()
 
-    def _stop_arms_for_sides(self, sides: tuple[str, ...]) -> None:
+    def _stop_arms_for_sides(self, sides: tuple[str, ...], *, when: str = "before gripper setup") -> None:
         calls: list[tuple[str, Any]] = []
         for side in sides:
             robot = self._left_robot if side == "left" else self._right_robot
@@ -543,15 +543,14 @@ class FlexivDualArm(Robot):
 
             def stop(side: str = side, robot: Any = robot) -> None:
                 if robot.fault():
-                    logger.warning("[FLEXIV] %s arm faulted; skip Stop before gripper setup", side)
+                    logger.warning("[FLEXIV] %s arm faulted; skip Stop %s", side, when)
                     return
                 if not robot.operational():
                     logger.warning(
-                        "[FLEXIV] %s arm is not operational; skip Stop before gripper setup",
-                        side,
+                        "[FLEXIV] %s arm is not operational; skip Stop %s", side, when,
                     )
                     return
-                logger.info("[FLEXIV] Stopping %s arm before gripper setup", side)
+                logger.info("[FLEXIV] Stopping %s arm %s", side, when)
                 robot.Stop()
 
             calls.append((side, stop))

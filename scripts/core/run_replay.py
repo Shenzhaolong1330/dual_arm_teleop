@@ -10,7 +10,10 @@ logging.basicConfig(level=logging.WARNING, format="%(message)s")
 from pathlib import Path
 from typing import Dict, Any
 from robots import SUPPORTED_ROBOTS, create_robot_config, create_robot
-from robots.dual_arm_schema import AXES, recording_semantics, validate_recording_semantics
+from robots.dual_flexiv_wuji.config_flexiv_wuji import apply_recorded_wuji_control
+from robots.dual_arm_schema import (
+    AXES, DEX_IK_EPISODE_ANCHORS, cartesian_action_keys, recording_semantics, validate_recording_semantics,
+)
 from scripts.core.robot_selection import (
     ROBOT_DETAIL_CONFIG_FILES, add_selection_arguments, load_session_config, merge_config,
 )
@@ -101,8 +104,17 @@ class ReplayConfig:
                 f"Supported types: {SUPPORTED_ROBOTS}"
             )
 
-def _check_dex_replay_start(robot, dataset, frame_idx):
+def _check_dex_replay_start(robot, dataset, frame_idx, joint_anchor=None):
     # A relative EE trajectory cannot be replayed from an arbitrary measured pose.
+    if joint_anchor is not None:
+        live_q = robot.get_arm_joint_positions()
+        for side in ("left", "right"):
+            error = np.max(np.abs(np.asarray(live_q[side]) - joint_anchor[side]))
+            if not np.isfinite(error) or error > 0.025:
+                raise ValueError(
+                    f"{side} replay start joint configuration differs by {error:.4f} rad. "
+                    "Match the recorded arm configuration before replay."
+                )
     robot.rebase_action_origin()
     obs = robot.get_observation()
     names = list(dataset.features["observation.state"]["names"])
@@ -125,6 +137,23 @@ def _check_dex_replay_start(robot, dataset, frame_idx):
             )
 
 
+def _read_ik_episode_anchor(info, episode_idx):
+    anchors = info.get(DEX_IK_EPISODE_ANCHORS, {})
+    anchor = anchors.get(str(episode_idx)) if isinstance(anchors, dict) else None
+    if not isinstance(anchor, dict):
+        raise ValueError(f"No saved IK reference or joint anchor for episode {episode_idx}")
+    result = []
+    for field in ("initial_q_rad", "reference_q_rad"):
+        group = anchor.get(field)
+        if not isinstance(group, dict) or set(group) != {"left", "right"}:
+            raise ValueError(f"Invalid replay IK anchor field {field}")
+        vectors = {side: np.asarray(group[side], dtype=float) for side in ("left", "right")}
+        if any(q.shape != (7,) or not np.isfinite(q).all() for q in vectors.values()):
+            raise ValueError(f"Replay IK anchor {field} must contain 7 finite radians per arm")
+        result.append({side: q.tolist() for side, q in vectors.items()})
+    return tuple(result)
+
+
 def run_replay(replay_cfg: ReplayConfig, *, dry_run=False):
     episode_idx = replay_cfg.episode_idx
     dataset = LeRobotDataset(replay_cfg.dataset_name, root=getattr(replay_cfg, "dataset_root", None))
@@ -136,8 +165,13 @@ def run_replay(replay_cfg: ReplayConfig, *, dry_run=False):
 
     dex_hand = replay_cfg.robot_type == "flexiv_wuji_dual_arm"
     kwargs = dict(replay_cfg.robot_config)
+    joint_anchor = None
     if dex_hand:
         kwargs["hand_command_fps"] = dataset.fps
+        apply_recorded_wuji_control(kwargs, dataset.meta.info)
+        if not kwargs.get("debug", False):
+            joint_anchor, reference = _read_ik_episode_anchor(dataset.meta.info, episode_idx)
+            kwargs.update({f"{side}_ik_reference_joints": q for side, q in reference.items()})
     robot_config = create_robot_config(replay_cfg.robot_type, **kwargs)
     robot = create_robot(replay_cfg.robot_type, robot_config)
     action_names = list(dataset.features["action"]["names"])
@@ -147,7 +181,13 @@ def run_replay(replay_cfg: ReplayConfig, *, dry_run=False):
         if list(dataset.features["observation.state"]["names"]) != list(robot.observation_features):
             raise ValueError("The dataset does not match the Flexiv+Wuji 52-channel state order")
         expected = recording_semantics(dataset.features, robot_config)
-        validate_recording_semantics(dataset.meta.info, dataset.features, expected)
+        info = dataset.meta.info
+        if robot_config.arm_control_version < 3:
+            # Old hand labels already contain the effective finger targets.
+            legacy_control = dict(info["dex_arm_control"])
+            legacy_control.pop("hand_max_joint_speed_rad_s", None)
+            info = {**info, "dex_arm_control": legacy_control}
+        validate_recording_semantics(info, dataset.features, expected)
 
     actions = []
     if dex_hand or dry_run:
@@ -160,10 +200,11 @@ def run_replay(replay_cfg: ReplayConfig, *, dry_run=False):
         print(f"DRY_RUN_OK: episode {episode_idx}, {len(actions)} frames, {len(action_names)} actions/frame.")
         return
 
+    guarded_arm_keys = cartesian_action_keys(dataset.features) if dex_hand and not robot_config.debug else ()
     try:
         robot.connect()
         if dex_hand:
-            _check_dex_replay_start(robot, dataset, selected_frame_indices[0])
+            _check_dex_replay_start(robot, dataset, selected_frame_indices[0], joint_anchor)
         log_say(f"Replaying episode {episode_idx} with {len(selected_frame_indices)} frames")
         for j, frame_idx in enumerate(selected_frame_indices):
             t0 = time.perf_counter()
@@ -171,11 +212,18 @@ def run_replay(replay_cfg: ReplayConfig, *, dry_run=False):
                 name: float(dataset.hf_dataset[frame_idx]["action"][i])
                 for i, name in enumerate(action_names)
             }
-            robot.send_action(action)
+            sent = robot.send_action(action)
+            if any(abs(sent[key] - action[key]) > 1e-8 for key in guarded_arm_keys):
+                raise RuntimeError(f"Flexiv replay stopped at frame {frame_idx} because the arm target was limited")
             busy_wait(max(0.0, 1.0 / dataset.fps - (time.perf_counter() - t0)))
+        if dex_hand:
+            robot.wait_for_hand_targets()
         if replay_cfg.reset_on_finish:
             try:
-                robot.reset()
+                if dex_hand:
+                    robot.rebase_action_origin()
+                else:
+                    robot.reset()
             except Exception as exc:
                 if dex_hand:
                     raise

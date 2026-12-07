@@ -2,13 +2,13 @@
 # Supported: dobot_dual_arm, franka_dual_arm, nero_dual_arm, arx_dual_arm, flexiv_dual_arm, franka.
 # 工作站默认本体可由 station.local.yaml 覆盖，也可使用 --robot-type。
 # robot_type: &robot_type "nero_dual_arm"
-robot_type: &robot_type "flexiv_dual_arm"
+# robot_type: &robot_type "flexiv_dual_arm"
 # robot_type: &robot_type "franka_dual_arm"
-
+robot_type: &robot_type "flexiv_wuji_dual_arm"
 record:
   robot_type: *robot_type
   # Quest: A = 保存当前 episode -> reset -> 自动下一段；B = 丢弃当前段 -> reset -> 自动重录。
-  repo_id: &repo_id "{robot_type}/X_embodiment_snack" # 自动使用顶部 robot_type；也可填写固定 repo_id
+  repo_id: &repo_id "{robot_type}/test" # 自动使用顶部 robot_type；也可填写固定 repo_id
   # repo_id: &repo_id "franka_dual_arm/insert_tube_rack_hard" # dataset repo name on HuggingFace
   # Suggested format: <robot_task<num>_step<num>>/<description>, e.g. nero_task3_step1/2mL_empty
 

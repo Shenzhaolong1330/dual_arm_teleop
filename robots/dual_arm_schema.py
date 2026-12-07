@@ -201,6 +201,40 @@ def recording_semantics(features, robot_config=None, teleop_config=None) -> dict
             "world_convention": "base_midpoint_x_forward_y_left_z_up_v1",
             "episode_anchor": "measured_state_at_rebase",
         }
+    if hand_keys and hasattr(robot_config, "arm_control_version"):
+        info["dex_arm_control"] = {
+            "version": robot_config.arm_control_version,
+            "mode": "offline_simulation" if robot_config.debug else "rdk_nrt_joint_impedance",
+            "ee_command": "accepted_ik_input_delta" if not robot_config.debug else "cartesian_target_delta",
+            "ik_previous_weight": robot_config.ik_previous_weight,
+            "ik_reference_weight": robot_config.ik_reference_weight,
+            "ik_position_tolerance_m": robot_config.ik_position_tolerance_m,
+            "ik_orientation_tolerance_rad": robot_config.ik_orientation_tolerance_rad,
+            "joint_impedance_stiffness_scale": robot_config.joint_impedance_stiffness_scale,
+            "joint_impedance_damping_ratio": robot_config.joint_impedance_damping_ratio,
+            "joint_max_acceleration_rad_s2": robot_config.joint_max_acceleration_rad_s2,
+            "command_fps": robot_config.hand_command_fps,
+            "left_tool_name": robot_config.left_tool_name,
+            "right_tool_name": robot_config.right_tool_name,
+        }
+        if robot_config.arm_control_version >= 4:
+            info["dex_arm_control"]["ik_home_nullspace_max_step_rad"] = robot_config.ik_home_nullspace_max_step_rad
+        if robot_config.arm_control_version >= 5:
+            info["dex_arm_control"].update(
+                max_cartesian_delta_m=robot_config.max_cartesian_delta,
+                max_rotation_delta_rad=robot_config.max_rotation_delta,
+            )
+        if robot_config.arm_control_version < 3:
+            window = robot_config.ik_joint_window_rad
+            if window is not None:
+                window = list(window) if isinstance(window, (list, tuple)) else [window] * 7
+            info["dex_arm_control"].update(
+                ik_joint_window_rad=window,
+                ik_max_joint_step_rad=robot_config.ik_max_joint_step_rad,
+                joint_max_velocity_rad_s=robot_config.joint_max_velocity_rad_s,
+                max_cartesian_delta_m=robot_config.max_cartesian_delta,
+                max_rotation_delta_rad=robot_config.max_rotation_delta,
+            )
     frame = getattr(robot_config, "observation_pose_frame", None)
     if frame in ("base", "world"):
         info["observation_pose_frame"] = frame
@@ -219,6 +253,9 @@ def recording_semantics(features, robot_config=None, teleop_config=None) -> dict
         from robots.physical_alignment import physical_metadata
         info.update(physical_metadata(robot_config))
     return info
+
+
+DEX_IK_EPISODE_ANCHORS = "dex_ik_episode_anchors"
 
 
 def validate_recording_semantics(info, features, expected_semantics=None) -> None:

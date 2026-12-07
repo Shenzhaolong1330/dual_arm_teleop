@@ -1,6 +1,11 @@
 """Use Quest for arm increments and MANUS for absolute finger targets."""
 
+import logging
+
 from teleoperators.oculus_teleoperator import OculusTeleop
+
+
+logger = logging.getLogger(__name__)
 
 
 class QuestManusTeleop(OculusTeleop):
@@ -13,8 +18,10 @@ class QuestManusTeleop(OculusTeleop):
         self._manus = ManusRetargeter(**manus_config)
 
     def connect(self):
+        logger.info("[STARTUP] Waiting for both MANUS glove skeletons")
         self._manus.connect()
         try:
+            logger.info("[STARTUP] Both MANUS glove streams ready. Connecting Quest")
             super().connect()
         except BaseException:
             self._manus.disconnect()

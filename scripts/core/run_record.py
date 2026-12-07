@@ -1,11 +1,16 @@
 import argparse
 import copy
+from collections import deque
+from contextlib import ExitStack
+import gzip
 import json
 import yaml
 from pathlib import Path
 from typing import Dict, Any
 import numpy as np
 from scripts.utils.dataset_utils import generate_dataset_name, update_dataset_info
+from scripts.core.foot_pedal import FootPedal
+from scripts.core.rerun_cameras import init_camera_blueprint, log_camera_observations, log_recording_preview
 from scripts.core.robot_selection import add_selection_arguments, load_session_config
 from robots import (
     SUPPORTED_ROBOTS,
@@ -13,10 +18,12 @@ from robots import (
     create_robot,
 )
 from robots.dual_arm_schema import (
+    DEX_IK_EPISODE_ANCHORS,
     GRIPPER_ACTION_SEMANTICS, GRIPPER_ACTION_SEMANTICS_KEY,
-    metric_gripper_keys, cartesian_action_keys, command_target_action,
+    metric_gripper_keys, cartesian_action_keys, dex_hand_action_keys, command_target_action,
     recording_semantics, validate_recording_semantics, finite_gripper_value,
 )
+from robots.dual_flexiv_wuji.config_flexiv_wuji import apply_recorded_wuji_control
 from robots.camera_health import CameraStreamError, check_camera_health
 from teleoperators.quest_manus import QuestManusTeleop
 from teleoperators import (
@@ -24,6 +31,7 @@ from teleoperators import (
     OculusTeleop,
 )
 from teleoperators.oculus_teleoperator.processing_profiles import resolve_processing_config
+from lerobot.cameras import make_cameras_from_configs
 from lerobot.cameras.configs import ColorMode, Cv2Rotation
 from lerobot.cameras.realsense.camera_realsense import RealSenseCameraConfig
 from lerobot.processor import make_default_processors
@@ -34,6 +42,7 @@ import shutil
 import termios, sys
 import threading
 import time
+from tempfile import NamedTemporaryFile
 from lerobot.utils.constants import HF_LEROBOT_HOME
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
 from lerobot.datasets.utils import hw_to_dataset_features, build_dataset_frame, write_info, load_info
@@ -45,7 +54,6 @@ from lerobot.utils.constants import ACTION, OBS_STR
 from lerobot.utils.control_utils import predict_action
 from lerobot.utils.robot_utils import busy_wait
 from lerobot.utils.utils import get_safe_torch_device
-from lerobot.utils.visualization_utils import log_rerun_data
 from dataclasses import field
 from scripts.core.policy_config_utils import (
     build_policy_config,
@@ -401,12 +409,18 @@ class RecordConfig:
         self.dual_arm = teleop.get("dual_arm", True)
         self._parse_teleop_config(teleop)
         self.manus_config = {}
+        self.foot_pedal_device: Path | None = None
         if self.robot_type == "flexiv_wuji_dual_arm":
             if self.mirror_teleop or not self.dual_arm:
                 raise ValueError("Flexiv+Wuji requires same-side, dual-arm Quest input")
             if self.run_mode == RUN_MODE_MIX:
                 raise ValueError("Flexiv+Wuji supports run_record and run_policy. Mixed takeover still uses a scalar gripper contract.")
             self.manus_config = dict(teleop.get("manus_config", {}))
+            pedal_device = teleop.get("foot_pedal_device")
+            if pedal_device is not None and self.run_mode == RUN_MODE_RECORD:
+                if not isinstance(pedal_device, str) or not Path(pedal_device).is_absolute():
+                    raise ValueError("teleop.foot_pedal_device must be an absolute Linux input event path")
+                self.foot_pedal_device = Path(pedal_device)
         
         # Policy config is only required when the run mode actually executes a policy.
         self.policy_type: str | None = None
@@ -469,6 +483,7 @@ class RecordConfig:
         self.cameras_enabled = cam.get("enabled", True)
         self.left_wrist_cam_serial = cam.get("left_wrist_cam_serial")
         self.right_wrist_cam_serial = cam.get("right_wrist_cam_serial")
+        self.right_wrist_cam_rotation = Cv2Rotation(cam.get("right_wrist_cam_rotation_deg", 0))
         self.head_cam_serial = cam.get("head_cam_serial")
         self.cam_width: int = cam.get("width", 424)
         self.cam_height: int = cam.get("height", 240)
@@ -559,6 +574,7 @@ class RecordConfig:
                 return OculusTeleopConfig(
                     processing_profile=self.quest_processing_profile,
                     use_gripper=self.use_gripper,
+                    require_grip=self.foot_pedal_device is None,
                     gripper_min_width=float(self.robot_extra_config.get("gripper_min_width", 0.0)),
                     gripper_max_open=self.gripper_max_open,
                     ip=self.oculus_ip,
@@ -637,9 +653,21 @@ def _cleanup_unsaved_dataset(dataset, dataset_path: Path) -> None:
     handle_incomplete_dataset(dataset_path)
 
 
-def _save_camera_checked_episode(robot, dataset) -> None:
+def _save_camera_checked_episode(robot, dataset, *, ik_anchor=None) -> None:
     check_camera_health(robot)
-    dataset.save_episode()
+    if ik_anchor is None:
+        dataset.save_episode()
+        return
+    # Put the per-episode seed in existing dataset metadata. It is not a
+    # policy input and does not change the 52-element state/action tensors.
+    episode = str(dataset.meta.total_episodes)
+    anchors = dataset.meta.info.setdefault(DEX_IK_EPISODE_ANCHORS, {})
+    anchors[episode] = ik_anchor
+    try:
+        dataset.save_episode()
+    except BaseException:
+        anchors.pop(episode, None)
+        raise
 
 
 def _discard_camera_failed_episode(dataset) -> None:
@@ -1435,7 +1463,7 @@ def run_mix_record_loop(
             saved_steps += 1
 
         if display_data:
-            log_rerun_data(observation=obs_processed, action=sent_action)
+            log_recording_preview(observation=obs_processed, action=sent_action)
 
         dt_s = time.perf_counter() - loop_start_t
         busy_wait(1 / fps - dt_s)
@@ -1514,6 +1542,16 @@ def _episode_control_boundary(action: dict[str, Any], events: dict) -> bool:
             events["rerecord_episode"] = True
     events["episode_control_held"] = pressed
     return pressed
+
+
+def _foot_episode_boundary(pedal: FootPedal, events: dict) -> bool:
+    choice = pedal.poll()
+    if choice is None:
+        return False
+    events["episode_control"] = choice
+    events["reset_episode"] = True
+    events["rerecord_episode"] = choice == "discard"
+    return True
 
 
 def _metric_reset_boundary(action, features, events) -> bool:
@@ -1670,7 +1708,7 @@ def _record_run_mix_reset_motion(
         )
         saved_steps += 1
         if display_data:
-            log_rerun_data(observation=obs_processed, action=sent_action)
+            log_recording_preview(observation=obs_processed, action=sent_action)
 
     add_frame(initial_obs_processed)
     thread, result = _start_robot_action_thread(robot, sent_action)
@@ -1716,7 +1754,7 @@ def _record_standard_reset_motion(
         single_task=single_task,
     )
     if display_data:
-        log_rerun_data(observation=initial_obs_processed, action=action_values)
+        log_recording_preview(observation=initial_obs_processed, action=action_values)
 
     thread, result = _start_robot_action_thread(robot, robot_action_to_send)
     while thread.is_alive():
@@ -1733,7 +1771,7 @@ def _record_standard_reset_motion(
             single_task=single_task,
         )
         if display_data:
-            log_rerun_data(observation=obs_processed, action=action_values)
+            log_recording_preview(observation=obs_processed, action=action_values)
         busy_wait(1 / fps - (time.perf_counter() - loop_start_t))
 
     thread.join()
@@ -1751,10 +1789,40 @@ def _record_standard_reset_motion(
         single_task=single_task,
     )
     if display_data:
-        log_rerun_data(observation=final_obs_processed, action=action_values)
+        log_recording_preview(observation=final_obs_processed, action=action_values)
 
     sent_action = result.get("sent_action")
     return dict(sent_action or robot_action_to_send)
+
+
+def _save_wuji_failure_trace(rows, reason: str, directory: Path) -> Path:
+    """Save host read/send times and the three hand vectors after disconnect."""
+    directory.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(dir=directory, prefix="wuji_teleop_fault_", suffix=".jsonl.gz",
+                           delete=False) as output:
+        with gzip.open(output, "wt", encoding="utf-8") as trace:
+            header = {
+                "error": reason, "export_unix_s": time.time(),
+                "export_monotonic_s": time.perf_counter(),
+                "joint_order": "left then right, 20 joints per hand in firmware order",
+                "columns": ["observation_read_s", "glove_read_s", "send_return_s",
+                            "observed_rad", "retargeted_glove_rad", "sent_rad"],
+                "clock": "host monotonic seconds at control-loop boundaries",
+            }
+            trace.write(json.dumps(header) + "\n")
+            for row in rows:
+                trace.write(json.dumps(row) + "\n")
+    return Path(output.name)
+
+
+def _send_recording_action(robot, action, teleop):
+    if getattr(robot, "name", None) == "flexiv_wuji_dual_arm" and not _is_reset_requested_action(action):
+        get_references = getattr(teleop, "get_motion_reference_ids", None)
+        if get_references is not None:
+            references = get_references()
+            if references is not None:
+                return robot.send_teleop_action(action, references)
+    return robot.send_action(action)
 
 
 def record_loop_with_recorded_resets(
@@ -1772,6 +1840,8 @@ def record_loop_with_recorded_resets(
     control_time_s: int | float | None = None,
     single_task: str | None = None,
     display_data: bool = False,
+    foot_pedal: FootPedal | None = None,
+    hand_trace: deque | None = None,
 ) -> None:
     if dataset is not None and dataset.fps != fps:
         raise ValueError(f"The dataset fps should be equal to requested fps ({dataset.fps} != {fps}).")
@@ -1783,14 +1853,35 @@ def record_loop_with_recorded_resets(
 
     timestamp = 0.0
     start_episode_t = time.perf_counter()
-    while control_time_s is None or timestamp < control_time_s:
+    pedal_generation = None
+    trace_keys = ()
+    if hand_trace is not None and dataset is not None and teleop is not None and policy is None:
+        trace_keys = dex_hand_action_keys(dataset.features)
+    recorded_frames = 0
+    while control_time_s is None or (recorded_frames / fps if foot_pedal is not None else timestamp) < control_time_s:
         start_loop_t = time.perf_counter()
 
         if events["exit_early"]:
             events["exit_early"] = False
             break
+        if foot_pedal is not None:
+            if _foot_episode_boundary(foot_pedal, events):
+                break
+            if not foot_pedal.enabled:
+                if display_data and robot.cameras:
+                    # Reading an observation also checks both hands' motion diagnostics.
+                    log_camera_observations(robot.get_observation())
+                else:
+                    robot.check_hand_motion_health()
+                busy_wait(1 / fps - (time.perf_counter() - start_loop_t))
+                continue
+            if pedal_generation != foot_pedal.generation:
+                teleop.reset_motion_reference()
+                pedal_generation = foot_pedal.generation
 
         obs = robot.get_observation()
+        if trace_keys:
+            observation_read_at = time.perf_counter()
         obs_processed = robot_observation_processor(obs)
 
         if policy is not None or dataset is not None:
@@ -1812,6 +1903,9 @@ def record_loop_with_recorded_resets(
             action_values = make_robot_action(action_values, dataset.features)
         elif teleop is not None:
             raw_action = teleop.get_action()
+            if trace_keys:
+                glove_read_at = time.perf_counter()
+                glove_angles = [float(raw_action[key]) for key in trace_keys]
             if _episode_control_boundary(raw_action, events):
                 if events.get("episode_control"):
                     break
@@ -1829,6 +1923,14 @@ def record_loop_with_recorded_resets(
             continue
 
         robot_action_to_send = robot_action_processor((action_values, obs))
+
+        if foot_pedal is not None:
+            # Input/observation processing can outlast a pedal transition.
+            if _foot_episode_boundary(foot_pedal, events):
+                break
+            if not foot_pedal.enabled or foot_pedal.generation != pedal_generation:
+                busy_wait(1 / fps - (time.perf_counter() - start_loop_t))
+                continue
 
         reset_action = dict(robot_action_to_send)
         if _is_reset_requested_action(action_values):
@@ -1858,14 +1960,19 @@ def record_loop_with_recorded_resets(
             )
         else:
             check_camera_health(robot)
-            sent_action = robot.send_action(robot_action_to_send)
+            sent_action = _send_recording_action(robot, robot_action_to_send, teleop if policy is None else None)
+            if trace_keys:
+                hand_trace.append((observation_read_at, glove_read_at, time.perf_counter(),
+                                   [float(obs[key]) for key in trace_keys], glove_angles,
+                                   [float(sent_action[key]) for key in trace_keys]))
+            recorded_frames += 1
             if dataset is not None:
                 action_values = command_target_action(action_values, sent_action, dataset.features)
                 action_frame = build_dataset_frame(dataset.features, action_values, prefix=ACTION)
                 check_camera_health(robot)
                 dataset.add_frame({**observation_frame, **action_frame, "task": single_task})
             if display_data:
-                log_rerun_data(observation=obs_processed, action=action_values)
+                log_recording_preview(observation=obs_processed, action=action_values)
 
         busy_wait(1 / fps - (time.perf_counter() - start_loop_t))
         timestamp = time.perf_counter() - start_episode_t
@@ -1933,15 +2040,53 @@ def _wait_for_next_episode_with_teleop(
                 if events["metric_reset_held"]:
                     busy_wait(1 / fps)
                     continue
-            robot.send_action(robot_action_to_send)
+            _send_recording_action(robot, robot_action_to_send, teleop)
             moved = True
 
         if display_data and action_values is not None:
-            log_rerun_data(observation=obs_processed, action=action_values)
+            log_recording_preview(observation=obs_processed, action=action_values)
 
         dt_s = time.perf_counter() - loop_start_t
         busy_wait(1 / fps - dt_s)
     return moved
+
+
+def _rgb_camera_configs(record_cfg: RecordConfig) -> dict:
+    return {
+        name: RealSenseCameraConfig(
+            serial_number_or_name=str(serial), fps=record_cfg.fps,
+            width=record_cfg.cam_width, height=record_cfg.cam_height,
+            color_mode=ColorMode.RGB, use_depth=False, rotation=rotation,
+        )
+        for name, serial, rotation in (
+            ("left_wrist_image", record_cfg.left_wrist_cam_serial, Cv2Rotation.NO_ROTATION),
+            ("right_wrist_image", record_cfg.right_wrist_cam_serial,
+             getattr(record_cfg, "right_wrist_cam_rotation", Cv2Rotation.NO_ROTATION)),
+            ("head_image", record_cfg.head_cam_serial, Cv2Rotation.NO_ROTATION),
+        )
+    }
+
+
+def _preview_cameras(record_cfg: RecordConfig) -> None:
+    configs = _rgb_camera_configs(record_cfg)
+    cameras = make_cameras_from_configs(configs)
+    try:
+        with ExitStack() as stack:
+            for name, camera in cameras.items():
+                try:
+                    camera.connect(warmup=False)
+                finally:
+                    if camera.is_connected:
+                        stack.callback(camera.disconnect)
+                camera.async_read(timeout_ms=5000)
+                logging.info("[CAM] %s connected (%s)", name, configs[name].serial_number_or_name)
+            init_rerun(session_name="Station RGB cameras")
+            init_camera_blueprint(cameras)
+            while True:
+                images = {name: camera.async_read(timeout_ms=1500) for name, camera in cameras.items()}
+                log_camera_observations(images)
+    except KeyboardInterrupt:
+        logging.info("[CAM] Preview closed")
 
 
 def run_record(record_cfg: RecordConfig):
@@ -1950,9 +2095,19 @@ def run_record(record_cfg: RecordConfig):
     dataset_root = None
     dataset = None
     created_dataset = False
+    recording_started = False
+    hand_trace = None
+    is_dex = record_cfg.robot_type == "flexiv_wuji_dual_arm"
     robot = None
     teleop = None
+    foot_pedal = None
+    inputs = ExitStack()
     try:
+        pedal_path = getattr(record_cfg, "foot_pedal_device", None)
+        if pedal_path is not None:
+            foot_pedal = inputs.enter_context(FootPedal(pedal_path))
+            logging.info("[PEDAL] Hold Space to record. Left discards, Right saves; both return Home.")
+
         if record_cfg.dataset_name is not None:
             dataset_name = record_cfg.dataset_name
             data_version = "manual"
@@ -1968,18 +2123,7 @@ def run_record(record_cfg: RecordConfig):
         # if not record_cfg.debug:
         #     check_joint_offsets(record_cfg)        
         
-        camera_config = {
-            name: RealSenseCameraConfig(
-                serial_number_or_name=serial, fps=record_cfg.fps,
-                width=record_cfg.cam_width, height=record_cfg.cam_height,
-                color_mode=ColorMode.RGB, use_depth=False, rotation=Cv2Rotation.NO_ROTATION,
-            )
-            for name, serial in (
-                ("left_wrist_image", record_cfg.left_wrist_cam_serial),
-                ("right_wrist_image", record_cfg.right_wrist_cam_serial),
-                ("head_image", record_cfg.head_cam_serial),
-            )
-        } if getattr(record_cfg, "cameras_enabled", True) else {}
+        camera_config = _rgb_camera_configs(record_cfg) if getattr(record_cfg, "cameras_enabled", True) else {}
 
         # Create teleop config using the new method
         teleop_config = record_cfg.create_teleop_config()
@@ -1999,6 +2143,9 @@ def run_record(record_cfg: RecordConfig):
             "control_mode": record_cfg.control_mode,
             **record_cfg.robot_extra_config,
         }
+        resume_info = load_info(dataset_root) if record_cfg.resume else None
+        if is_dex and resume_info is not None and "arm_control_version" not in robot_config_kwargs:
+            apply_recorded_wuji_control(robot_config_kwargs, resume_info)
         robot_config = create_robot_config(
             record_cfg.robot_type,
             **robot_config_kwargs,
@@ -2103,7 +2250,7 @@ def run_record(record_cfg: RecordConfig):
 
         semantics = recording_semantics(dataset_features, robot_config, teleop_config)
         if record_cfg.resume:
-            validate_recording_semantics(load_info(dataset_root), dataset_features, semantics)
+            validate_recording_semantics(resume_info, dataset_features, semantics)
             dataset = LeRobotDataset(
                 dataset_name,
                 root=dataset_root,
@@ -2130,14 +2277,11 @@ def run_record(record_cfg: RecordConfig):
         # Set the episode metadata buffer size to 1, so that each episode is saved immediately
         dataset.meta.metadata_buffer_size = record_cfg.save_meta_period
 
-        # Initialize keyboard listener.
-        # Rerun visualization can introduce periodic stalls when transport is unstable,
-        # so only initialize it when display is explicitly enabled.
-        # Initialize keyboard listener.
-        # Rerun visualization can introduce periodic stalls when transport is unstable,
-        # so only initialize it when display is explicitly enabled.
-        _, events = init_keyboard_listener()
-        if record_cfg.display:
+        if foot_pedal is None:
+            _, events = init_keyboard_listener()
+        else:
+            events = dict(exit_early=False, rerecord_episode=False, stop_recording=False)
+        if record_cfg.display and not is_dex:
             init_rerun(session_name="recording")
 
         # Create processor
@@ -2179,7 +2323,7 @@ def run_record(record_cfg: RecordConfig):
                 },
             )
 
-        if record_cfg.robot_type == "flexiv_wuji_dual_arm":
+        if is_dex:
             # Check inputs before acquiring the hardware command paths.
             if teleop is not None:
                 teleop.connect()
@@ -2188,6 +2332,11 @@ def run_record(record_cfg: RecordConfig):
                 output = policy.config.output_features.get(ACTION)
                 if output is None or tuple(output.shape) != tuple(expected):
                     raise ValueError(f"Flexiv+Wuji policy requires action shape {expected}")
+            if record_cfg.display:
+                logging.info("[STARTUP] Starting Rerun preview")
+                init_rerun(session_name="recording")
+                init_camera_blueprint(camera_config, show_signals=True)
+            logging.info("[STARTUP] Connecting Flexiv arms and Wuji hands")
             robot.connect()
         else:
             robot.connect()
@@ -2201,9 +2350,20 @@ def run_record(record_cfg: RecordConfig):
 
         while episode_idx < record_cfg.num_episodes and not events["stop_recording"]:
             events["reset_episode"] = False
+            ik_anchor = None
             if record_cfg.robot_type == "flexiv_wuji_dual_arm":
-                robot.rebase_action_origin()
-            logging.info(f"====== [RECORD] Recording episode {episode_idx + 1} of {record_cfg.num_episodes} ======")
+                initial_q = robot.rebase_action_origin()
+                if not record_cfg.debug:
+                    ik_anchor = {
+                        "initial_q_rad": initial_q,
+                        "reference_q_rad": robot.get_ik_reference_joints(),
+                    }
+            if foot_pedal is not None:
+                foot_pedal.require_release()
+                logging.info("[PEDAL] Episode %d ready. Press and hold Space to record.", episode_idx + 1)
+            else:
+                logging.info(f"====== [RECORD] Recording episode {episode_idx + 1} of {record_cfg.num_episodes} ======")
+            recording_started = True
             if record_cfg.run_mode == RUN_MODE_MIX:
                 mix_stats = run_mix_record_loop(
                     robot=loop_robot,
@@ -2234,6 +2394,8 @@ def run_record(record_cfg: RecordConfig):
                     mix_stats["complete_expert_label_steps"],
                 )
             else:
+                if is_dex and record_cfg.run_mode == RUN_MODE_RECORD and not record_cfg.debug:
+                    hand_trace = deque(maxlen=max(1, round(45 * record_cfg.fps)))
                 record_loop_with_recorded_resets(
                     robot=robot,
                     events=events,
@@ -2249,6 +2411,8 @@ def run_record(record_cfg: RecordConfig):
                     control_time_s=record_cfg.episode_time_sec,
                     single_task=record_cfg.task_description,
                     display_data=record_cfg.display,
+                    foot_pedal=foot_pedal,
+                    hand_trace=hand_trace,
                 )
 
             if dataset.episode_buffer is not None and dataset.episode_buffer.get("size", 0) > 0:
@@ -2325,7 +2489,8 @@ def run_record(record_cfg: RecordConfig):
                         episode_idx + 1,
                     )
             elif dataset.episode_buffer is not None and dataset.episode_buffer.get("size", 0) > 0:
-                _save_camera_checked_episode(robot, dataset)
+                episode_metadata = {"ik_anchor": ik_anchor} if ik_anchor is not None else {}
+                _save_camera_checked_episode(robot, dataset, **episode_metadata)
                 saved_episode = True
 
             if saved_episode:
@@ -2338,7 +2503,7 @@ def run_record(record_cfg: RecordConfig):
                 logging.info("====== [RESET] Resetting robot to home ======")
                 robot.reset()
                 home_at_finish = True
-            if more_episodes and episode_control is None:
+            if more_episodes and episode_control is None and foot_pedal is None:
                 moved_while_waiting = _wait_for_next_episode_with_teleop(
                     robot=robot,
                     teleop=teleop,
@@ -2403,16 +2568,22 @@ def run_record(record_cfg: RecordConfig):
         camera_failure = isinstance(e, CameraStreamError)
         if camera_failure:
             _discard_camera_failed_episode(dataset)
-        if teleop is not None:
-            try:
-                teleop.disconnect()
-            except Exception as cleanup_err:  # noqa: BLE001
-                logging.warning("[CLEANUP] teleop.disconnect failed: %s", cleanup_err)
         if robot is not None:
             try:
                 robot.disconnect()
             except Exception as cleanup_err:  # noqa: BLE001
                 logging.warning("[CLEANUP] robot.disconnect failed: %s", cleanup_err)
+        if teleop is not None:
+            try:
+                teleop.disconnect()
+            except Exception as cleanup_err:  # noqa: BLE001
+                logging.warning("[CLEANUP] teleop.disconnect failed: %s", cleanup_err)
+        if hand_trace:
+            try:
+                path = _save_wuji_failure_trace(hand_trace, str(e), Path.home() / ".wuji" / "logs")
+                logging.error("[WUJI] Last %d hand commands and feedback saved to %s", len(hand_trace), path)
+            except Exception as trace_err:
+                logging.warning("[WUJI] Could not save hand command trace: %s", trace_err)
         if dataset is not None:
             try:
                 dataset.finalize()
@@ -2420,7 +2591,12 @@ def run_record(record_cfg: RecordConfig):
                 logging.warning("[CLEANUP] dataset.finalize failed: %s", cleanup_err)
         dataset_path = dataset_root if dataset_root is not None else Path(HF_LEROBOT_HOME) / str(dataset_name)
         if created_dataset and not camera_failure:
-            _cleanup_unsaved_dataset(dataset, dataset_path)
+            if foot_pedal is not None:
+                logging.warning("[KEEP] Dataset folder retained at %s", dataset_path)
+            elif is_dex and not recording_started:
+                logging.error("[STARTUP] Recording never started. Dataset folder retained at %s", dataset_path)
+            else:
+                _cleanup_unsaved_dataset(dataset, dataset_path)
         elif camera_failure:
             logging.error(
                 "[CAMERA] Recording aborted. Previously saved episodes retained in %s. "
@@ -2430,16 +2606,16 @@ def run_record(record_cfg: RecordConfig):
 
     except KeyboardInterrupt:
         logging.info("\n====== [INFO] Ctrl+C detected, cleaning up incomplete dataset... ======")
-        if teleop is not None:
-            try:
-                teleop.disconnect()
-            except Exception as cleanup_err:  # noqa: BLE001
-                logging.warning("[CLEANUP] teleop.disconnect failed: %s", cleanup_err)
         if robot is not None:
             try:
                 robot.disconnect()
             except Exception as cleanup_err:  # noqa: BLE001
                 logging.warning("[CLEANUP] robot.disconnect failed: %s", cleanup_err)
+        if teleop is not None:
+            try:
+                teleop.disconnect()
+            except Exception as cleanup_err:  # noqa: BLE001
+                logging.warning("[CLEANUP] teleop.disconnect failed: %s", cleanup_err)
         if dataset is not None:
             try:
                 dataset.finalize()
@@ -2447,8 +2623,13 @@ def run_record(record_cfg: RecordConfig):
                 logging.warning("[CLEANUP] dataset.finalize failed: %s", cleanup_err)
         dataset_path = dataset_root if dataset_root is not None else Path(HF_LEROBOT_HOME) / str(dataset_name)
         if created_dataset:
-            _cleanup_unsaved_dataset(dataset, dataset_path)
+            if foot_pedal is not None:
+                logging.warning("[KEEP] Dataset folder retained at %s", dataset_path)
+            else:
+                _cleanup_unsaved_dataset(dataset, dataset_path)
         sys.exit(1)
+    finally:
+        inputs.close()
 
 
 def _load_record_cfg_yaml(cfg_path: Path, **selection) -> Dict[str, Any]:
@@ -2482,7 +2663,10 @@ def main(argv: list[str] | None = None):
     parser = argparse.ArgumentParser(description="Record LeRobot dual-arm data.")
     add_selection_arguments(parser)
     parser.add_argument("--repo-id", help="Dataset namespace/task, optionally containing {robot_type}.")
-    parser.add_argument("--dry-run", action="store_true", help="Validate and show the selected config without connecting hardware.")
+    preview = parser.add_mutually_exclusive_group()
+    preview.add_argument("--dry-run", action="store_true", help="Validate and show the selected config without connecting hardware.")
+    preview.add_argument("--preview-cameras", action="store_true",
+                         help="Show the three RGB cameras in Rerun until Ctrl+C, without connecting robot actuators.")
     parser.add_argument(
         "--config",
         "--config-path",
@@ -2524,6 +2708,9 @@ def main(argv: list[str] | None = None):
         project_root=project_root,
         config_source_name=str(args.config_path),
     )
+    if args.preview_cameras:
+        _preview_cameras(record_cfg)
+        return
     if args.dry_run:
         from robots.dual_arm_schema import action_feature_names, observation_state_feature_names
         from robots.physical_alignment import EMBODIMENT_IDS, physical_metadata
@@ -2550,10 +2737,14 @@ def main(argv: list[str] | None = None):
             "run_mode": record_cfg.run_mode, "fps": record_cfg.fps,
             "robot_ip": record_cfg.robot_ip, "robot_port": record_cfg.robot_port,
             "robot": record_cfg.robot_extra_config,
+            "cameras_enabled": record_cfg.cameras_enabled,
+            "rerun_display": record_cfg.display,
             "cameras": {"left_wrist": record_cfg.left_wrist_cam_serial,
                         "right_wrist": record_cfg.right_wrist_cam_serial,
                         "head": record_cfg.head_cam_serial},
             "quest_processing": record_cfg.create_teleop_config().processing_metadata(),
+            "foot_pedal_device": str(record_cfg.foot_pedal_device) if record_cfg.foot_pedal_device else None,
+            "quest_requires_grip": record_cfg.create_teleop_config().require_grip,
             "physical_alignment": alignment,
             "action_names": action_names,
             "observation_state_names": state_names,

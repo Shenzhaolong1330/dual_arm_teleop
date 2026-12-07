@@ -13,8 +13,15 @@ from scripts.core.run_record import RecordConfig, _default_scripts_dir, _load_re
 ROBOT_TYPE = "flexiv_wuji_dual_arm"
 
 
-def test_flexiv_wuji_episode_round_trip(tmp_path, monkeypatch):
-    config = create_robot_config(ROBOT_TYPE, debug=True)
+@pytest.mark.parametrize("version", [1, 2, 3, 4, 5])
+def test_flexiv_wuji_episode_round_trip(tmp_path, monkeypatch, version):
+    legacy = dict(ik_joint_window_rad=0.35, ik_max_joint_step_rad=0.015,
+                  joint_max_velocity_rad_s=0.35, joint_max_acceleration_rad_s2=0.6 if version < 3 else 2.0,
+                  max_cartesian_delta=0.012, max_rotation_delta=0.04)
+    config = create_robot_config(
+        ROBOT_TYPE, debug=True, arm_control_version=version,
+        ik_home_nullspace_max_step_rad=0.008, **legacy,
+    )
     robot = create_robot(ROBOT_TYPE, config)
     assert len(robot.action_features) == len(robot.observation_features) == 52
     assert list(robot.action_features)[12:32] == [f"left_hand_joint_{n:02d}" for n in range(20)]
@@ -28,6 +35,11 @@ def test_flexiv_wuji_episode_round_trip(tmp_path, monkeypatch):
         repo_id, fps=30, features=features, robot_type=ROBOT_TYPE, root=root, use_videos=False,
     )
     dataset.meta.info.update(recording_semantics(features, config))
+    if version < 3:
+        dataset.meta.info["dex_arm_control"]["hand_max_joint_speed_rad_s"] = 2.0
+    else:
+        assert "ik_max_joint_step_rad" not in dataset.meta.info["dex_arm_control"]
+    assert ("ik_home_nullspace_max_step_rad" in dataset.meta.info["dex_arm_control"]) == (version >= 4)
     write_info(dataset.meta.info, dataset.root)
 
     robot.connect()
@@ -47,12 +59,16 @@ def test_flexiv_wuji_episode_round_trip(tmp_path, monkeypatch):
         accepted = robot.send_action(raw)
         label = command_target_action(raw, accepted, features)
         labels.append(list(label.values()))
-        assert label["left_delta_ee_pose.x"] == pytest.approx(config.max_cartesian_delta)
-        assert 0 < label["right_hand_joint_00"] <= raw["right_hand_joint_00"] + 1e-7
+        assert label["left_delta_ee_pose.x"] == pytest.approx(0.012 if version not in (3, 4) else 0.5)
+        assert label["right_hand_joint_00"] == pytest.approx(raw["right_hand_joint_00"])
         obs_frame = build_dataset_frame(features, obs, prefix="observation")
         act_frame = build_dataset_frame(features, label, prefix="action")
         dataset.add_frame({**obs_frame, **act_frame, "task": "offline replay"})
-    dataset.save_episode()
+    from scripts.core.run_record import _save_camera_checked_episode
+
+    ik_seed = robot.get_ik_reference_joints()
+    ik_anchor = {"initial_q_rad": ik_seed, "reference_q_rad": ik_seed}
+    _save_camera_checked_episode(robot, dataset, ik_anchor=ik_anchor)
     dataset.finalize()
     reference = robot.get_observation()
     robot.disconnect()
@@ -69,11 +85,18 @@ def test_flexiv_wuji_episode_round_trip(tmp_path, monkeypatch):
     monkeypatch.setattr(run_replay, "create_robot", capture)
     replay = run_replay.ReplayConfig({
         "dataset_name": repo_id, "dataset_root": str(root), "robot_type": ROBOT_TYPE,
-        "robot": {}, "debug": True, "reset_on_finish": False,
+        "robot": {"hand_max_joint_speed_rad_s": 1.0},
+        "debug": True, "reset_on_finish": False,
     })
     run_replay.run_replay(replay, dry_run=True)
     run_replay.run_replay(replay)
     result = instances[-1]
+    assert result.config.arm_control_version == version
+    if version >= 4:
+        assert result.config.ik_home_nullspace_max_step_rad == pytest.approx(0.008)
+    if version >= 5:
+        assert result.config.max_cartesian_delta == pytest.approx(0.012)
+        assert result.config.max_rotation_delta == pytest.approx(0.04)
     result.connect()
     observed = result.get_observation()
     result.disconnect()
@@ -81,6 +104,7 @@ def test_flexiv_wuji_episode_round_trip(tmp_path, monkeypatch):
     assert observed["right_hand_joint_00"] == pytest.approx(reference["right_hand_joint_00"], abs=1e-6)
     persisted = LeRobotDataset(repo_id, root=root)
     assert np.allclose([row["action"] for row in persisted.hf_dataset], labels)
+    assert run_replay._read_ik_episode_anchor(persisted.meta.info, 0) == (ik_seed, ik_seed)
 
 
 def test_flexiv_wuji_station_does_not_mirror_or_require_cameras():
@@ -90,6 +114,35 @@ def test_flexiv_wuji_station_does_not_mirror_or_require_cameras():
     assert not config.mirror_teleop and not config.use_gripper
     assert not config.cameras_enabled
     assert config.robot_extra_config["hand_command_fps"] == config.fps
+    assert config.fps == 30 and config.robot_extra_config["hand_publish_fps"] == 200
+
+
+def test_live_wuji_recording_configures_three_rgb_streams_for_rerun():
+    from lerobot.cameras.realsense.camera_realsense import RealSenseCamera
+    from scripts.core.run_record import _rgb_camera_configs
+
+    path = _default_scripts_dir() / "config" / "record_cfg.yaml"
+    selected = _load_record_cfg_yaml(path, robot_type=ROBOT_TYPE, use_station=False)["record"]
+    config = RecordConfig(selected)
+    assert config.cameras_enabled and config.display
+    cameras = _rgb_camera_configs(config)
+    assert set(cameras) == {"left_wrist_image", "head_image", "right_wrist_image"}
+    assert len({camera.serial_number_or_name for camera in cameras.values()}) == 3
+    for camera in cameras.values():
+        assert camera.serial_number_or_name.isdigit()
+        assert (camera.width, camera.height, camera.fps) == (424, 240, 30)
+    raw_frame = np.zeros((240, 424, 3), dtype=np.uint8)
+    raw_frame[0, 0] = [12, 34, 56]
+    for name, camera in cameras.items():
+        expected = raw_frame[::-1, ::-1] if name == "right_wrist_image" else raw_frame
+        np.testing.assert_array_equal(RealSenseCamera(camera)._postprocess_image(raw_frame), expected)
+
+
+def test_obsolete_hand_speed_does_not_change_live_commands():
+    path = _default_scripts_dir() / "config" / "record_flexiv_wuji.yaml"
+    cfg = _load_record_cfg_yaml(path, robot_type=ROBOT_TYPE, use_station=False)["record"]
+    cfg.setdefault("teleop", {})["hand_max_joint_speed_rad_s"] = 0.1
+    assert "hand_max_joint_speed_rad_s" not in RecordConfig(cfg).robot_extra_config
 
 
 def test_flexiv_wuji_teleop_and_policy_share_effective_labels(monkeypatch):
@@ -150,17 +203,18 @@ def test_manus_source_pairs_physical_sides_and_rejects_stale_frames():
     import time
     from types import SimpleNamespace
 
-    from teleoperators.manus_input import MEDIAPIPE_TO_MANUS, ManusRetargeter, manus_to_mediapipe
+    from teleoperators.manus_input import ManusRetargeter, manus_to_mediapipe
 
     points = [[0.0, 0.0, 0.0]]
     points += [[0.04 + j * 0.015, (finger - 2) * 0.02, 0.004]
                for finger in range(5) for j in range(4)]
-    raw = dict(zip(MEDIAPIPE_TO_MANUS, points, strict=True))
-    prepared = manus_to_mediapipe(raw)
-    np.testing.assert_allclose(prepared, np.array(points) * [1, -1, 1], atol=1e-7)
-    del raw[MEDIAPIPE_TO_MANUS[-1]]
+    order = tuple(range(21))
+    raw = dict(zip(order, points, strict=True))
+    prepared = manus_to_mediapipe(raw, order)
+    np.testing.assert_allclose(prepared, np.array(points), atol=1e-7)
+    del raw[order[-1]]
     with pytest.raises(ValueError, match="missing required node"):
-        manus_to_mediapipe(raw)
+        manus_to_mediapipe(raw, order)
 
     teleop = ManusRetargeter(left_glove_id="0x10", right_glove_id="0x20")
     teleop._initialized = True
@@ -178,3 +232,178 @@ def test_manus_source_pairs_physical_sides_and_rejects_stale_frames():
     teleop._frames[0x10] = (now - 1.0, prepared)
     with pytest.raises(TimeoutError, match="left hand frame"):
         teleop.get_action()
+
+
+def test_manus_forwards_retargeted_joint_angles(monkeypatch):
+    from types import SimpleNamespace
+
+    from teleoperators import manus_input
+
+    monkeypatch.setattr(manus_input, "time", SimpleNamespace(monotonic=lambda: 1.0))
+    teleop = manus_input.ManusRetargeter()
+    teleop._initialized = True
+    teleop._glove_sides = {0x10: "left", 0x20: "right"}
+    points = np.zeros((21, 3))
+    teleop._frames = {0x10: (1.0, points), 0x20: (1.0, points)}
+    teleop._sessions = {
+        "left": SimpleNamespace(step=lambda _: np.full(20, np.deg2rad(-110))),
+        "right": SimpleNamespace(step=lambda _: np.full(20, np.deg2rad(130))),
+    }
+
+    targets = teleop.get_action()
+    assert teleop.get_action() == targets
+    left = [targets[f"left_hand_joint_{i:02d}"] for i in range(20)]
+    right = [targets[f"right_hand_joint_{i:02d}"] for i in range(20)]
+    np.testing.assert_allclose(left, np.deg2rad(-110))
+    np.testing.assert_allclose(right, np.deg2rad(130))
+
+
+def test_manus_filter_advances_on_glove_frames_and_survives_pedal_reengagement(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from teleoperators import manus_input
+    from teleoperators.oculus_teleoperator import OculusTeleopConfig
+    from teleoperators.quest_manus import QuestManusTeleop
+
+    class RetargetSession:
+        def __init__(self):
+            self.previous = None
+            self.samples = 0
+
+        def step(self, points):
+            self.samples += 1
+            value = points[0, 0]
+            self.previous = value if self.previous is None else (self.previous + value) / 2
+            return np.full(20, self.previous)
+
+        def reset(self):
+            self.previous = None
+
+    now = 1.03
+    monkeypatch.setattr(manus_input, "time", SimpleNamespace(monotonic=lambda: now))
+    combined = QuestManusTeleop(OculusTeleopConfig(calibration_dir=tmp_path), {})
+    combined.oculus_robot = Mock()
+    teleop = combined._manus
+    teleop._initialized = True
+    teleop._glove_sides = {0x10: "left", 0x20: "right"}
+    sessions = {side: RetargetSession() for side in ("left", "right")}
+    teleop._sessions = sessions
+
+    def observe(t, value, source_stamp=0):
+        frame = t, np.full((21, 3), value)
+        teleop._accept_skeleton_frames({0x10: frame, 0x20: frame}, source_stamp=source_stamp)
+
+    observe(1.00, 0.0)
+    for stamp, when in enumerate((1.01, 1.02, 1.03), 1):
+        observe(when, 0.4, source_stamp=stamp)
+    observe(1.02, 0.0)  # Out-of-order callbacks cannot rewind the filter.
+    observe(1.03, 0.0)  # A duplicate sample cannot advance it again.
+    observe(1.04, 0.0, source_stamp=3)  # The same SDK sample may arrive again.
+    targets = teleop.get_action()
+    assert targets["left_hand_joint_00"] == pytest.approx(0.35)
+    assert teleop.get_action() == targets
+    assert [session.samples for session in sessions.values()] == [4, 4]
+
+    combined.reset_motion_reference()
+    combined.oculus_robot.reset_motion_reference.assert_called_once_with()
+    assert teleop.get_action() == targets
+    assert [session.samples for session in sessions.values()] == [4, 4]
+
+    teleop.reset_motion_reference()
+    assert teleop.get_action()["left_hand_joint_00"] == pytest.approx(0.4)
+    assert [session.samples for session in sessions.values()] == [5, 5]
+
+
+@pytest.mark.parametrize("id_shift", [0, 100])
+def test_manus_sdk_roles_match_mediapipe_finger_order(id_shift):
+    from types import SimpleNamespace
+
+    from teleoperators.manus_input import _landmark_order, _landmark_roles, manus_to_mediapipe
+
+    chain = SimpleNamespace(Hand=13, FingerThumb=5, FingerIndex=6, FingerMiddle=7, FingerRing=8, FingerPinky=9)
+    joint = SimpleNamespace(Invalid=0, Metacarpal=1, Proximal=2, Intermediate=3, Distal=4, Tip=5)
+    roles = _landmark_roles(chain, joint)
+    node_info = [SimpleNamespace(nodeId=id_shift, chainType=13, fingerJointType=0, side=1)]
+    node_index = 1
+    for finger in range(5, 10):
+        for joint_type in ((1, 2, 4, 5) if finger == 5 else (1, 2, 3, 4, 5)):
+            node_info.append(SimpleNamespace(
+                nodeId=id_shift + node_index, chainType=finger, fingerJointType=joint_type, side=1,
+            ))
+            node_index += 1
+
+    order = _landmark_order(reversed(node_info), roles, side=1)
+    expected_order = (0, 1, 2, 3, 4, 6, 7, 8, 9, 11, 12, 13, 14, 16, 17, 18, 19, 21, 22, 23, 24)
+    assert order == tuple(i + id_shift for i in expected_order)
+    with pytest.raises(ValueError, match="missing landmark role"):
+        _landmark_order(node_info[:-1], roles, side=1)
+
+    wrist = np.array([0.11, -0.06, 0.03])
+    points = np.vstack((
+        wrist, [wrist + [0.042 + 0.016 * link, 0.02 * finger, 0.005]
+                for finger in range(-2, 3) for link in range(4)],
+    ))
+    nodes = dict(zip(order, points, strict=True))
+    np.testing.assert_allclose(manus_to_mediapipe(nodes, order), points - wrist, atol=1e-7)
+
+
+def test_record_saves_per_episode_arm_anchor_for_live_replay():
+    from types import SimpleNamespace
+
+    from robots.dual_arm_schema import DEX_IK_EPISODE_ANCHORS
+    from scripts.core.run_record import _save_camera_checked_episode
+
+    keys = ("left", "right")
+    anchor = {
+        "initial_q_rad": {side: np.arange(7) * 0.1 for side in keys},
+        "reference_q_rad": {side: np.arange(7) * 0.2 for side in keys},
+    }
+    anchor = {key: {side: q.tolist() for side, q in group.items()} for key, group in anchor.items()}
+    info = {}
+    robot = SimpleNamespace(check_camera_health=lambda: None)
+    calls = []
+    dataset = SimpleNamespace(
+        meta=SimpleNamespace(total_episodes=3, info=info),
+        save_episode=lambda: calls.append(info[DEX_IK_EPISODE_ANCHORS]["3"]),
+    )
+    _save_camera_checked_episode(robot, dataset, ik_anchor=anchor)
+    assert calls == [anchor]
+    initial, reference = run_replay._read_ik_episode_anchor(info, 3)
+    assert initial == anchor["initial_q_rad"]
+    assert reference == anchor["reference_q_rad"]
+    with pytest.raises(ValueError, match="No saved IK reference"):
+        run_replay._read_ik_episode_anchor(info, 4)
+
+    wrong = SimpleNamespace(get_arm_joint_positions=lambda: {"left": [1] * 7, "right": [1] * 7})
+    with pytest.raises(ValueError, match="joint configuration differs"):
+        run_replay._check_dex_replay_start(wrong, None, 0, initial)
+
+
+def test_flexiv_wuji_recording_reset_homes_arms_and_hands():
+    q_home = [0.01] * 7
+    config = create_robot_config(
+        ROBOT_TYPE, debug=True, left_home_joints=q_home, right_home_joints=q_home,
+    )
+    robot = create_robot(ROBOT_TYPE, config)
+    robot.connect()
+    try:
+        home = robot.get_observation()
+        action = dict.fromkeys(robot.action_features, 0.0)
+        action.update({
+            "left_delta_ee_pose.x": 0.003,
+            "right_delta_ee_pose.y": 0.004,
+            "left_hand_joint_01": 0.01,
+            "right_hand_joint_02": 0.01,
+        })
+        robot.send_action(action)
+        displaced = robot.get_observation()
+        for key in ("left_ee_pose.x", "right_ee_pose.y", "left_hand_joint_01", "right_hand_joint_02"):
+            assert displaced[key] != home[key]
+        robot.reset()
+        assert robot.get_observation() == home
+        assert robot.get_arm_joint_positions() == {"left": q_home, "right": q_home}
+        robot.send_action(action)
+        assert robot.get_observation() == displaced
+    finally:
+        robot.disconnect()
