@@ -318,6 +318,10 @@ class RecordConfig:
             if self.run_mode == RUN_MODE_MIX:
                 raise ValueError("Flexiv+Wuji supports run_record and run_policy. Mixed takeover still uses a scalar gripper contract.")
             self.manus_config = dict(teleop.get("manus_config", {}))
+            for key in ("left_calibration_path", "right_calibration_path"):
+                if self.manus_config.get(key) is not None:
+                    path = Path(self.manus_config[key]).expanduser()
+                    self.manus_config[key] = self.project_root / path
             pedal_device = teleop.get("foot_pedal_device")
             if pedal_device is not None and self.run_mode == RUN_MODE_RECORD:
                 if not isinstance(pedal_device, str) or not Path(pedal_device).is_absolute():

@@ -20,6 +20,8 @@ robot-record --config scripts/config/record_flexiv_wuji.yaml --dry-run
 - 工位实机入口 `robot-record` 默认采集左腕、头部和右腕三路 RGB，规格为 424×240、30 fps。右腕画面在读取时按 `right_wrist_cam_rotation_deg` 旋转 180°，校正倒装后用于预览和录制。Rerun 的 Cameras 标签页在脚踏松开和踩下时均显示实时画面。踩下中踏板时同步写入新数据集的视频、状态和动作。
 - `robot-record --preview-cameras` 单独打开三路画面。预览终端中按 Ctrl+C 可释放相机，随后可启动正式录制。显式选择 `record_flexiv_wuji.yaml` 时使用模拟机器人配置。
 
+MANUS Core 导出的左右手 `.mcal` 可以放在本地仓库的 `calibration/manus/`。在 `station.local.yaml` 的 `robots.flexiv_wuji_dual_arm.teleop.manus_config` 中设置 `left_calibration_path` 和 `right_calibration_path`，相对路径以仓库根目录为准。采集启动时，MANUS SDK 按已配置的手套 ID 应用校准，成功后终端会显示 `[MANUS] Applied` 并开始读取骨架。校准文件缺失或 SDK 拒绝导入会中止启动。未指定路径的一侧使用 SDK 当前的校准。[MANUS SDK 校准导入](https://docs.manus-meta.com/3.2.1/Plugins/SDK/C%2B%2B/SDK%20Client/#loading-glove-calibrations)
+
 ## 脚踏采集
 
 5090 的 `scripts/config/station.local.yaml` 在 `robots.flexiv_wuji_dual_arm.teleop.foot_pedal_device` 指向 PCsensor 脚踏板的 Linux 键盘设备。该设置用于 `run_record`。

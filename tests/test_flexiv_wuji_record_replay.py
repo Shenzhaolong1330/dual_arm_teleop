@@ -311,6 +311,87 @@ def test_manus_source_pairs_physical_sides_and_rejects_stale_frames():
         teleop.get_action()
 
 
+@pytest.mark.parametrize("reject_right", [False, True])
+def test_manus_loads_calibration_before_initializing_landmarks(tmp_path, monkeypatch, reject_right):
+    import sys
+    from enum import IntEnum
+    from unittest.mock import Mock
+
+    from cffi import FFI
+    from teleoperators import manus_input
+
+    class CalibrationResult(IntEnum):
+        Success = 1
+        WrongSideError = 3
+
+    left, right = tmp_path / "left.mcal", tmp_path / "right.mcal"
+    left.write_bytes(b"left\x00calibration")
+    right.write_bytes(b"right\x00calibration")
+    teleop = manus_input.ManusRetargeter(
+        left_glove_id="0x10", right_glove_id="0x20",
+        left_calibration_path=left, right_calibration_path=right,
+    )
+    teleop._glove_sides = {0x20: "right", 0x10: "left"}
+    ffi = FFI()
+    ffi.cdef("""
+        typedef struct { int view, up, handedness; float unitScale; } CoordinateSystemVUH;
+        typedef struct { int unused; } ManusHost;
+        typedef int SetGloveCalibrationReturnCode;
+    """)
+    expected = [(0x10, left.read_bytes()), (0x20, right.read_bytes())]
+    applied = []
+
+    def set_calibration(glove_id, payload, size, result):
+        applied.append((glove_id, bytes(ffi.buffer(payload, size))))
+        result[0] = CalibrationResult.WrongSideError if reject_right and glove_id == 0x20 else CalibrationResult.Success
+        return 0
+
+    def count_hosts(count):
+        count[0] = 1
+        return 0
+
+    lib = Mock(return_value=0)
+    lib.configure_mock(**{
+        f"{name}.return_value": 0 for name in (
+            "CoreSdk_InitializeIntegrated", "CoreSdk_InitializeCoordinateSystemWithVUH", "CoreSdk_LookForHosts",
+            "CoreSdk_GetAvailableHostsFound", "CoreSdk_ConnectToHost", "CoreSdk_SetRawSkeletonHandMotion",
+            "CoreSdk_ShutDown",
+        )
+    })
+    lib.CoreSdk_GetNumberOfAvailableHostsFound.side_effect = count_hosts
+    lib.CoreSdk_SetGloveCalibration.side_effect = set_calibration
+    sdk = SimpleNamespace(register_landscape_callback=lambda _: 0, register_raw_skeleton_callback=lambda _: 0)
+    monkeypatch.setitem(sys.modules, "manus_sdk", SimpleNamespace(
+        lib=lib, ffi=ffi, ManusSDK=lambda: sdk, SDKReturnCode=SimpleNamespace(Success=0),
+        AxisPolarity=SimpleNamespace(PositiveZ=0), AxisView=SimpleNamespace(XFromViewer=0),
+        HandMotion=SimpleNamespace(None_=0), Side=SimpleNamespace(Left=0, Right=1),
+        ChainType=None, FingerJointType=None, SetGloveCalibrationReturnCode=CalibrationResult,
+    ))
+    monkeypatch.setitem(sys.modules, "wuji_sdk", SimpleNamespace(
+        RetargetSession=SimpleNamespace(for_hand=Mock()), HandModel=SimpleNamespace(WujiHand2=0),
+        Handedness=SimpleNamespace(Left=0, Right=1),
+    ))
+    monkeypatch.setattr(manus_input, "_landmark_roles", lambda *_: ())
+
+    def prepare_landmarks(_):
+        assert applied == expected
+
+    prepare = Mock(side_effect=prepare_landmarks)
+    monkeypatch.setattr(teleop, "_prepare_landmark_orders", prepare)
+    monkeypatch.setattr(teleop, "read_targets", Mock(side_effect=[TimeoutError("awaiting skeleton"), {}]))
+
+    if reject_right:
+        with pytest.raises(RuntimeError, match="right glove .*WrongSideError"):
+            teleop.connect()
+        prepare.assert_not_called()
+        lib.CoreSdk_ShutDown.assert_called_once()
+    else:
+        teleop.connect()
+        assert prepare.call_count == 2
+        teleop.disconnect()
+    assert applied == expected
+
+
 def test_manus_forwards_retargeted_joint_angles(monkeypatch):
     from types import SimpleNamespace
 

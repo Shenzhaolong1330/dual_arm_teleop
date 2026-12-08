@@ -7,6 +7,7 @@ import math
 import threading
 import time
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 
 import numpy as np
 
@@ -72,6 +73,8 @@ class ManusRetargeter:
         *,
         left_glove_id: int | str | None = None,
         right_glove_id: int | str | None = None,
+        left_calibration_path: str | Path | None = None,
+        right_calibration_path: str | Path | None = None,
         max_frame_age_s: float = 0.25,
     ):
         if not math.isfinite(max_frame_age_s) or max_frame_age_s <= 0:
@@ -82,6 +85,11 @@ class ManusRetargeter:
         }
         if left_glove_id is not None and self._expected_ids["left"] == self._expected_ids["right"]:
             raise ValueError("MANUS left and right glove IDs must be different")
+        self._calibration_paths = {
+            side: Path(path).expanduser()
+            for side, path in zip(SIDES, (left_calibration_path, right_calibration_path))
+            if path is not None
+        }
         self._max_frame_age_s = max_frame_age_s
         self._lock = threading.Lock()
         self._glove_sides: dict[int, str] = {}
@@ -98,6 +106,12 @@ class ManusRetargeter:
     def connect(self) -> None:
         if self._initialized:
             return
+        calibrations = {}
+        for side, path in self._calibration_paths.items():
+            data = path.read_bytes()
+            if not data:
+                raise ValueError(f"MANUS {side} calibration file is empty: {path}")
+            calibrations[side] = data
         try:
             import manus_sdk
             import wuji_sdk
@@ -145,6 +159,9 @@ class ManusRetargeter:
             deadline = time.monotonic() + 5.0
             while True:
                 try:
+                    if calibrations:
+                        self._apply_calibrations(calibrations)
+                        calibrations.clear()
                     self._prepare_landmark_orders(roles)
                     self.read_targets()
                     return
@@ -162,6 +179,24 @@ class ManusRetargeter:
     def _check(self, result: int, operation: str) -> None:
         if result != self._success:
             raise RuntimeError(f"MANUS failed to {operation} (SDK return code {result})")
+
+    def _apply_calibrations(self, calibrations: Mapping[str, bytes]) -> None:
+        with self._lock:
+            inventory = self._resolve_glove_ids()
+        lib, ffi = self._manus.lib, self._manus.ffi
+        codes = self._manus.SetGloveCalibrationReturnCode
+        for side, data in calibrations.items():
+            glove_id = inventory[side]
+            path = self._calibration_paths[side]
+            result = ffi.new("SetGloveCalibrationReturnCode*")
+            payload = ffi.new("unsigned char[]", data)
+            operation = f"load {side} glove {glove_id:#010x} calibration from {path}"
+            self._check(lib.CoreSdk_SetGloveCalibration(glove_id, payload, len(data), result), operation)
+            if result[0] != codes.Success:
+                raise RuntimeError(f"MANUS failed to {operation} (calibration result {codes(result[0]).name})")
+            logger.info("[MANUS] Applied %s glove %s calibration from %s", side, f"{glove_id:#010x}", path)
+        with self._lock:
+            self._selected_ids.update({side: inventory[side] for side in calibrations})
 
     def _on_landscape(self, landscape) -> None:
         devices = landscape.gloveDevices
