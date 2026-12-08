@@ -24,6 +24,7 @@ dist/
 outputs/
 oculus_reader/
 logs/
+/tea_debug.log
 calibration/*
 !calibration/__init__.py
 !calibration/charuco_calibration.py
