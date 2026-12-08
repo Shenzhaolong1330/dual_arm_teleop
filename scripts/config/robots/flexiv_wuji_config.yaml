@@ -64,15 +64,8 @@ robot:
   right_home_joints: [0.1101960757, -0.9220467459, -0.2331867174, 1.3226328304, 1.2566370614, 0.7196617234, -2.5075554356]
   home_joint_max_vel: 0.30
   home_joint_max_acc: 2.0
-  arm_control_version: 7
-  ik_previous_weight: 0.02
-  ik_reference_weight: 0.002
-  ik_home_nullspace_max_step_rad: 0.005
-  ik_position_tolerance_m: 0.001
-  ik_orientation_tolerance_rad: 0.015
   joint_impedance_stiffness_scale: 0.75
   joint_impedance_damping_ratio: 0.7
-  use_cartesian_servo_thread: true
   send_arms_parallel: true
   action_debug: false
 

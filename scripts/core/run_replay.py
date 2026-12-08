@@ -4,60 +4,34 @@ import time
 
 import numpy as np
 from scipy.spatial.transform import Rotation
-import yaml
 import logging
 logging.basicConfig(level=logging.WARNING, format="%(message)s")
 from pathlib import Path
 from typing import Dict, Any
 from robots import SUPPORTED_ROBOTS, create_robot_config, create_robot
-from robots.dual_flexiv_wuji.config_flexiv_wuji import apply_recorded_wuji_control
+from robots.dual_flexiv_wuji.config_flexiv_wuji import NATIVE_ARM_CONTROL_VERSION, apply_recorded_wuji_control
 from robots.dual_arm_schema import (
-    AXES, DEX_IK_EPISODE_ANCHORS, cartesian_action_keys, recording_semantics, validate_recording_semantics,
+    AXES, DEX_JOINT_EPISODE_ANCHORS, cartesian_action_keys, recording_semantics, validate_recording_semantics,
 )
 from scripts.core.robot_selection import (
-    ROBOT_DETAIL_CONFIG_FILES, add_selection_arguments, load_session_config, merge_config,
+    add_selection_arguments, default_record_cfg_path, load_robot_detail_config, load_session_config, merge_config,
 )
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
 from lerobot.utils.robot_utils import busy_wait
 from lerobot.utils.utils import log_say
 
 
-def _default_scripts_dir() -> Path:
-    return Path(__file__).resolve().parents[1]
-
-
-def _default_record_cfg_path() -> Path:
-    return _default_scripts_dir() / "config" / "record_cfg.yaml"
-
-
-ROBOT_CONFIG_DIR = Path("config") / "robots"
-
-
-def _load_das_config(robot_type: str) -> Dict[str, Any]:
-    config_name = ROBOT_DETAIL_CONFIG_FILES.get(robot_type)
-    if config_name is None:
-        raise ValueError(
-            "No robot config mapping is defined for robot_type="
-            f"{robot_type!r}. Add replay.robot or extend ROBOT_DETAIL_CONFIG_FILES."
-        )
-    das_config_path = _default_scripts_dir() / ROBOT_CONFIG_DIR / config_name
-    with open(das_config_path, "r") as f:
-        loaded = yaml.safe_load(f)
-    if not isinstance(loaded, dict):
-        raise ValueError(f"Robot config must be a mapping: {das_config_path}")
-    detail_cfg = loaded.get("record", loaded)
-    if not isinstance(detail_cfg, dict):
-        raise ValueError(f"Robot config `record` section must be a mapping: {das_config_path}")
-    return detail_cfg
-
-
 def _hydrate_replay_robot_details(cfg: Dict[str, Any]) -> Dict[str, Any]:
     hydrated = copy.deepcopy(cfg)
     robot_type = hydrated.get("robot_type", "dobot_dual_arm")
-    if "robot" in hydrated and hydrated.get("control_mode") is not None:
+    wuji = robot_type == "flexiv_wuji_dual_arm"
+    if not wuji and "robot" in hydrated and hydrated.get("control_mode") is not None:
         return hydrated
 
-    detail_cfg = _load_das_config(robot_type)
+    scripts_dir = Path(__file__).resolve().parents[1]
+    detail_cfg = load_robot_detail_config(
+        robot_type, scripts_dir, scripts_dir.parent, run_mode="run_record" if wuji else None,
+    )
     hydrated["robot"] = merge_config(detail_cfg["robot"], hydrated.get("robot", {}))
     teleop_cfg = detail_cfg.get("teleop", {})
     hydrated.setdefault("control_mode", teleop_cfg.get("control_mode", "oculus"))
@@ -137,21 +111,18 @@ def _check_dex_replay_start(robot, dataset, frame_idx, joint_anchor=None):
             )
 
 
-def _read_ik_episode_anchor(info, episode_idx):
-    anchors = info.get(DEX_IK_EPISODE_ANCHORS, {})
+def _read_joint_episode_anchor(info, episode_idx):
+    anchors = info.get(DEX_JOINT_EPISODE_ANCHORS, {})
     anchor = anchors.get(str(episode_idx)) if isinstance(anchors, dict) else None
     if not isinstance(anchor, dict):
-        raise ValueError(f"No saved IK reference or joint anchor for episode {episode_idx}")
-    result = []
-    for field in ("initial_q_rad", "reference_q_rad"):
-        group = anchor.get(field)
-        if not isinstance(group, dict) or set(group) != {"left", "right"}:
-            raise ValueError(f"Invalid replay IK anchor field {field}")
-        vectors = {side: np.asarray(group[side], dtype=float) for side in ("left", "right")}
-        if any(q.shape != (7,) or not np.isfinite(q).all() for q in vectors.values()):
-            raise ValueError(f"Replay IK anchor {field} must contain 7 finite radians per arm")
-        result.append({side: q.tolist() for side, q in vectors.items()})
-    return tuple(result)
+        raise ValueError(f"No saved joint anchor for episode {episode_idx}")
+    initial = anchor.get("initial_q_rad")
+    if not isinstance(initial, dict) or set(initial) != {"left", "right"}:
+        raise ValueError(f"Invalid initial joint anchor for episode {episode_idx}")
+    vectors = {side: np.asarray(q, dtype=float) for side, q in initial.items()}
+    if any(q.shape != (7,) or not np.isfinite(q).all() for q in vectors.values()):
+        raise ValueError("Replay joint anchor must contain 7 finite radians per arm")
+    return {side: q.tolist() for side, q in vectors.items()}
 
 
 def run_replay(replay_cfg: ReplayConfig, *, dry_run=False):
@@ -168,10 +139,10 @@ def run_replay(replay_cfg: ReplayConfig, *, dry_run=False):
     joint_anchor = None
     if dex_hand:
         kwargs["hand_command_fps"] = dataset.fps
-        apply_recorded_wuji_control(kwargs, dataset.meta.info)
+        version = apply_recorded_wuji_control(kwargs, dataset.meta.info)
+        legacy_recording = version != NATIVE_ARM_CONTROL_VERSION
         if not kwargs.get("debug", False):
-            joint_anchor, reference = _read_ik_episode_anchor(dataset.meta.info, episode_idx)
-            kwargs.update({f"{side}_ik_reference_joints": q for side, q in reference.items()})
+            joint_anchor = _read_joint_episode_anchor(dataset.meta.info, episode_idx)
     robot_config = create_robot_config(replay_cfg.robot_type, **kwargs)
     robot = create_robot(replay_cfg.robot_type, robot_config)
     action_names = list(dataset.features["action"]["names"])
@@ -182,24 +153,41 @@ def run_replay(replay_cfg: ReplayConfig, *, dry_run=False):
             raise ValueError("The dataset does not match the Flexiv+Wuji 52-channel state order")
         expected = recording_semantics(dataset.features, robot_config)
         info = dataset.meta.info
-        if robot_config.arm_control_version < 3:
-            # Old hand labels already contain the effective finger targets.
-            legacy_control = dict(info["dex_arm_control"])
-            legacy_control.pop("hand_max_joint_speed_rad_s", None)
-            info = {**info, "dex_arm_control": legacy_control}
+        if legacy_recording:
+            # Check the recorded label type, tools and rate without restoring the old solver.
+            native_control = expected["dex_arm_control"]
+            expected["dex_arm_control"] = {
+                "version": version,
+                "mode": "offline_simulation" if robot_config.debug else "rdk_nrt_joint_impedance",
+                "ee_command": "cartesian_target_delta" if robot_config.debug else "accepted_ik_input_delta",
+                **{key: native_control[key] for key in (
+                    "command_fps", "left_tool_name", "right_tool_name",
+                )},
+            }
+            original_control = info["dex_arm_control"]
+            info = {**info, "dex_arm_control": {
+                key: original_control.get(key) for key in expected["dex_arm_control"]
+            }}
         validate_recording_semantics(info, dataset.features, expected)
 
-    actions = []
+    actions = None
     if dex_hand or dry_run:
-        for frame_idx in selected_frame_indices:
+        actions = np.empty((len(selected_frame_indices), len(action_names)), dtype=float)
+        for index, frame_idx in enumerate(selected_frame_indices):
             vector = np.asarray(dataset.hf_dataset[frame_idx]["action"], dtype=float)
             if vector.shape != (len(action_names),) or not np.isfinite(vector).all():
                 raise ValueError(f"Invalid replay action at frame {frame_idx}")
-            actions.append(dict(zip(action_names, vector.tolist(), strict=True)))
+            actions[index] = vector
     if dry_run:
-        print(f"DRY_RUN_OK: episode {episode_idx}, {len(actions)} frames, {len(action_names)} actions/frame.")
+        print(f"DRY_RUN_OK: episode {episode_idx}, {len(selected_frame_indices)} frames, "
+              f"{len(action_names)} actions/frame.")
         return
 
+    if dex_hand and legacy_recording:
+        logging.warning(
+            "Replay uses native Flexiv Cartesian control for V%d data. "
+            "The joint trajectory can differ from the original recording.", version,
+        )
     guarded_arm_keys = cartesian_action_keys(dataset.features) if dex_hand and not robot_config.debug else ()
     try:
         robot.connect()
@@ -209,10 +197,11 @@ def run_replay(replay_cfg: ReplayConfig, *, dry_run=False):
         log_say(f"Replaying episode {episode_idx} with {len(selected_frame_indices)} frames")
         for j, frame_idx in enumerate(selected_frame_indices):
             t0 = time.perf_counter()
-            action = actions[j] if actions else {
-                name: float(dataset.hf_dataset[frame_idx]["action"][i])
-                for i, name in enumerate(action_names)
-            }
+            if actions is not None:
+                action = dict(zip(action_names, actions[j].tolist(), strict=True))
+            else:
+                values = dataset.hf_dataset[frame_idx]["action"]
+                action = {name: float(values[i]) for i, name in enumerate(action_names)}
             sent = robot.send_action(action)
             if any(abs(sent[key] - action[key]) > 1e-8 for key in guarded_arm_keys):
                 raise RuntimeError(f"Flexiv replay stopped at frame {frame_idx} because the arm target was limited")
@@ -248,7 +237,7 @@ def main(argv: list[str] | None = None):
         "--config-path",
         dest="config_path",
         type=Path,
-        default=_default_record_cfg_path(),
+        default=default_record_cfg_path(),
         help="Path to record_cfg.yaml.",
     )
     parser.add_argument("--dry-run", action="store_true", help="Validate the dataset without connecting hardware.")

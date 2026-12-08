@@ -31,16 +31,8 @@ def build_reset_config(source: Path, *, config: dict | None = None) -> dict:
         return config
 
     detail_path = record.get("das_config_path") or record.get("robot_config_path")
-    if detail_path:
-        from scripts.core.run_record import _resolve_das_config_path
-
-        root = Path(shared_reset.__file__).resolve().parents[2]
-        detail_path = _resolve_das_config_path(robot_type, root / "scripts", root, detail_path)
-        detail = yaml.safe_load(detail_path.read_text())
-        robot = dict(detail.get("record", detail)["robot"])
-        robot.update(record.get("robot") or {})
-    else:
-        robot = {**shared_reset._load_robot_cfg_from_das(robot_type), **(record.get("robot") or {})}
+    robot = shared_reset._load_robot_cfg_from_das(robot_type, detail_path)
+    robot.update(record.get("robot") or {})
 
     needs_gn01_init = bool(robot.get("use_gripper")) and any(
         robot.get(f"{side}_gripper_name") == "Flexiv-GN01" for side in ("left", "right")

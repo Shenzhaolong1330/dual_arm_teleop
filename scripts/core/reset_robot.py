@@ -4,24 +4,16 @@ import yaml
 from pathlib import Path
 from typing import Dict, Any
 from robots import (
-    SUPPORTED_ROBOTS,
     create_robot_config,
     create_robot,
 )
 import logging
 from scripts.core.robot_selection import (
-    ROBOT_DETAIL_CONFIG_FILES, ROBOT_CONFIG_DIR, add_selection_arguments, load_selected_robot,
+    add_selection_arguments, default_record_cfg_path as _default_record_cfg_path,
+    load_robot_detail_config, load_selected_robot,
 )
 
 logging.basicConfig(level=logging.INFO, format="%(message)s")
-
-
-def _default_scripts_dir() -> Path:
-    return Path(__file__).resolve().parents[1]
-
-
-def _default_record_cfg_path() -> Path:
-    return _default_scripts_dir() / "config" / "record_cfg.yaml"
 
 
 def _apply_reset_runtime_overrides(robot_type: str, robot_cfg: Dict[str, Any]) -> None:
@@ -59,21 +51,11 @@ def _apply_reset_runtime_overrides(robot_type: str, robot_cfg: Dict[str, Any]) -
         )
 
 
-def _load_robot_cfg_from_das(robot_type: str) -> Dict[str, Any]:
-    config_name = ROBOT_DETAIL_CONFIG_FILES.get(robot_type)
-    if config_name is None:
-        raise ValueError(
-            "No robot config mapping is defined for robot_type="
-            f"{robot_type!r}. Add record.robot or extend ROBOT_DETAIL_CONFIG_FILES."
-        )
-    das_config_path = _default_scripts_dir() / ROBOT_CONFIG_DIR / config_name
-    with open(das_config_path, "r") as f:
-        loaded = yaml.safe_load(f)
-    if not isinstance(loaded, dict):
-        raise ValueError(f"Robot config must be a mapping: {das_config_path}")
-    detail_cfg = loaded.get("record", loaded)
-    if not isinstance(detail_cfg, dict) or "robot" not in detail_cfg:
-        raise ValueError(f"Robot config must contain a `robot` mapping: {das_config_path}")
+def _load_robot_cfg_from_das(robot_type: str, explicit_path: str | Path | None = None) -> Dict[str, Any]:
+    scripts_dir = Path(__file__).resolve().parents[1]
+    detail_cfg = load_robot_detail_config(robot_type, scripts_dir, scripts_dir.parent, explicit_path)
+    if not isinstance(detail_cfg.get("robot"), dict):
+        raise ValueError(f"Robot config must contain a robot mapping for {robot_type}.")
     return dict(detail_cfg["robot"])
 
 

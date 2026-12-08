@@ -8,7 +8,7 @@ import pytest
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
 from lerobot.datasets.utils import build_dataset_frame, hw_to_dataset_features, write_info
 from robots import create_robot, create_robot_config
-from robots.dual_arm_schema import DEX_IK_EPISODE_ANCHORS, command_target_action, recording_semantics
+from robots.dual_arm_schema import DEX_JOINT_EPISODE_ANCHORS, command_target_action, recording_semantics
 from scripts.core import run_replay
 from scripts.core.run_record import RecordConfig, _default_scripts_dir, _load_record_cfg_yaml
 
@@ -17,21 +17,10 @@ ROBOT_TYPE = "flexiv_wuji_dual_arm"
 
 @pytest.mark.parametrize("version", [1, 2, 3, 4, 5, 6, 7])
 def test_flexiv_wuji_episode_round_trip(tmp_path, monkeypatch, version):
-    limits = dict(ik_joint_window_rad=0.35, ik_max_joint_step_rad=0.015,
-                  joint_max_velocity_rad_s=0.35, joint_max_acceleration_rad_s2=0.6 if version < 3 else 2.0,
-                  max_cartesian_delta=0.012, max_rotation_delta=0.04)
-    if version == 6:
-        limits.update(
-            ik_max_joint_step_rad=0.027, joint_max_target_lead_rad=0.065,
-            joint_max_velocity_rad_s=0.62, joint_max_acceleration_rad_s2=1.7,
-            max_rotation_delta=0.05,
-        )
-    if version == 7:
-        limits.update(hand_jump_threshold_rad=0.28, hand_jump_duration_sec=0.32, hand_publish_fps=180.)
     config = create_robot_config(
-        ROBOT_TYPE, debug=True, arm_control_version=version,
-        use_cartesian_servo_thread=version == 7, cartesian_servo_alpha=0.62,
-        ik_home_nullspace_max_step_rad=0.008, **limits,
+        ROBOT_TYPE, debug=True, max_cartesian_delta=0.012, cartesian_servo_alpha=0.62,
+        hand_jump_threshold_rad=0.28 if version == 7 else None,
+        hand_jump_duration_sec=0.32, hand_publish_fps=180.,
     )
     robot = create_robot(ROBOT_TYPE, config)
     assert len(robot.action_features) == len(robot.observation_features) == 52
@@ -46,15 +35,17 @@ def test_flexiv_wuji_episode_round_trip(tmp_path, monkeypatch, version):
         repo_id, fps=30, features=features, robot_type=ROBOT_TYPE, root=root, use_videos=False,
     )
     dataset.meta.info.update(recording_semantics(features, config))
+    control = dataset.meta.info["dex_arm_control"]
+    control["version"] = version
+    control["ik_previous_weight"] = 0.02  # Early datasets included retired solver fields.
+    if version < 7:
+        control.pop("cartesian_response")
     if version < 3:
-        dataset.meta.info["dex_arm_control"]["hand_max_joint_speed_rad_s"] = 2.0
-    elif version < 6:
-        assert "ik_max_joint_step_rad" not in dataset.meta.info["dex_arm_control"]
-    assert ("ik_home_nullspace_max_step_rad" in dataset.meta.info["dex_arm_control"]) == (4 <= version <= 6)
+        control["hand_max_joint_speed_rad_s"] = 2.0
     write_info(dataset.meta.info, dataset.root)
 
     robot.connect()
-    robot.rebase_action_origin()
+    initial_arm_joints = robot.rebase_action_origin()
     initial = robot.get_observation()
     assert initial["left_ee_pose.y"] == pytest.approx(0.3)
     assert initial["right_ee_pose.y"] == pytest.approx(-0.3)
@@ -70,16 +61,14 @@ def test_flexiv_wuji_episode_round_trip(tmp_path, monkeypatch, version):
         accepted = robot.send_action(raw)
         label = command_target_action(raw, accepted, features)
         labels.append(list(label.values()))
-        assert label["left_delta_ee_pose.x"] == pytest.approx(0.012 if version not in (3, 4) else 0.5)
+        assert label["left_delta_ee_pose.x"] == pytest.approx(0.012)
         assert label["right_hand_joint_00"] == pytest.approx(raw["right_hand_joint_00"])
         obs_frame = build_dataset_frame(features, obs, prefix="observation")
         act_frame = build_dataset_frame(features, label, prefix="action")
         dataset.add_frame({**obs_frame, **act_frame, "task": "offline replay"})
     from scripts.core.run_record import _save_camera_checked_episode
 
-    ik_seed = robot.get_ik_reference_joints()
-    ik_anchor = {"initial_q_rad": ik_seed, "reference_q_rad": ik_seed}
-    _save_camera_checked_episode(robot, dataset, ik_anchor=ik_anchor)
+    _save_camera_checked_episode(robot, dataset, initial_arm_joints=initial_arm_joints)
     dataset.finalize()
     reference = robot.get_observation()
     robot.disconnect()
@@ -102,15 +91,8 @@ def test_flexiv_wuji_episode_round_trip(tmp_path, monkeypatch, version):
     run_replay.run_replay(replay, dry_run=True)
     run_replay.run_replay(replay)
     result = instances[-1]
-    assert result.config.arm_control_version == version
-    if 4 <= version <= 6:
-        assert result.config.ik_home_nullspace_max_step_rad == pytest.approx(0.008)
-    if version >= 5:
-        assert result.config.max_cartesian_delta == pytest.approx(0.012)
-        assert result.config.max_rotation_delta == pytest.approx(config.max_rotation_delta)
-    if version == 6:
-        assert result.config.teleop_joint_limits() == config.teleop_joint_limits()
-    assert result.config.use_cartesian_servo_thread == (version == 7)
+    assert result.config.arm_control_version == 7
+    assert result.config.use_cartesian_servo_thread
     if version == 7:
         assert result.config.cartesian_servo_alpha == config.cartesian_servo_alpha
         assert result.config.hand_jump_threshold_rad == 0.28
@@ -125,11 +107,12 @@ def test_flexiv_wuji_episode_round_trip(tmp_path, monkeypatch, version):
     assert observed["right_hand_joint_00"] == pytest.approx(reference["right_hand_joint_00"], abs=1e-6)
     persisted = LeRobotDataset(repo_id, root=root)
     assert np.allclose([row["action"] for row in persisted.hf_dataset], labels)
-    assert run_replay._read_ik_episode_anchor(persisted.meta.info, 0) == (ik_seed, ik_seed)
+    assert run_replay._read_joint_episode_anchor(persisted.meta.info, 0) == initial_arm_joints
 
 
+@pytest.mark.parametrize("version", [6, 7])
 @pytest.mark.parametrize("outcome", ["success", "skip_finish_reset", "limited", "start_mismatch"])
-def test_hardware_replay_homes_around_successful_playback(monkeypatch, outcome):
+def test_hardware_replay_homes_around_successful_playback(monkeypatch, outcome, version):
     config = create_robot_config(ROBOT_TYPE, debug=False)
     template = create_robot(ROBOT_TYPE, config)
     features = {
@@ -141,8 +124,13 @@ def test_hardware_replay_homes_around_successful_playback(monkeypatch, outcome):
     anchor = {"left": [0.0] * 7, "right": [0.0] * 7}
     info = {
         **recording_semantics(features, config),
-        DEX_IK_EPISODE_ANCHORS: {"0": {"initial_q_rad": anchor, "reference_q_rad": anchor}},
+        DEX_JOINT_EPISODE_ANCHORS: {"0": {"initial_q_rad": anchor, "reference_q_rad": anchor}},
     }
+    if version == 6:
+        info["dex_arm_control"].update(
+            version=6, mode="rdk_nrt_joint_impedance", ee_command="accepted_ik_input_delta",
+        )
+        info["dex_arm_control"].pop("cartesian_response")
     dataset = SimpleNamespace(
         fps=30, features=features, meta=SimpleNamespace(info=info, robot_type=ROBOT_TYPE),
         hf_dataset={"episode_index": [0, 0, 0], **{i: {"action": list(action.values())} for i in range(3)}},
@@ -165,12 +153,18 @@ def test_hardware_replay_homes_around_successful_playback(monkeypatch, outcome):
     monkeypatch.setattr(run_replay, "_check_dex_replay_start", check_start)
     monkeypatch.setattr(run_replay, "log_say", lambda *args: None)
     monkeypatch.setattr(run_replay, "busy_wait", lambda *args: None)
-    monkeypatch.setattr(run_replay, "create_robot", lambda *args: SimpleNamespace(
-        name=ROBOT_TYPE, action_features=template.action_features, observation_features=template.observation_features,
-        connect=lambda: calls.append("connect"), disconnect=lambda: calls.append("disconnect"),
-        go_home=lambda: calls.append("home"), send_action=send_action,
-        wait_for_hand_targets=lambda: calls.append("wait_hands"),
-    ))
+    def create_native_robot(robot_type, robot_config):
+        assert robot_type == ROBOT_TYPE
+        assert robot_config.arm_control_version == 7
+        assert robot_config.use_cartesian_servo_thread
+        return SimpleNamespace(
+            name=ROBOT_TYPE, action_features=template.action_features, observation_features=template.observation_features,
+            connect=lambda: calls.append("connect"), disconnect=lambda: calls.append("disconnect"),
+            go_home=lambda: calls.append("home"), send_action=send_action,
+            wait_for_hand_targets=lambda: calls.append("wait_hands"),
+        )
+
+    monkeypatch.setattr(run_replay, "create_robot", create_native_robot)
     replay = run_replay.ReplayConfig({
         "dataset_name": "local/guarded-wuji-test", "robot_type": ROBOT_TYPE, "robot": {}, "debug": False,
         "reset_on_finish": outcome != "skip_finish_reset",
@@ -432,42 +426,30 @@ def test_manus_sdk_roles_match_mediapipe_finger_order(id_shift):
 
 
 def test_record_saves_per_episode_arm_anchor_for_live_replay():
-    from types import SimpleNamespace
-
-    from robots.dual_arm_schema import DEX_IK_EPISODE_ANCHORS
     from scripts.core.run_record import _save_camera_checked_episode
 
-    keys = ("left", "right")
-    anchor = {
-        "initial_q_rad": {side: np.arange(7) * 0.1 for side in keys},
-        "reference_q_rad": {side: np.arange(7) * 0.2 for side in keys},
-    }
-    anchor = {key: {side: q.tolist() for side, q in group.items()} for key, group in anchor.items()}
+    joints = {side: (np.arange(7) * 0.1).tolist() for side in ("left", "right")}
     info = {}
     robot = SimpleNamespace(check_camera_health=lambda: None)
     calls = []
     dataset = SimpleNamespace(
         meta=SimpleNamespace(total_episodes=3, info=info),
-        save_episode=lambda: calls.append(info[DEX_IK_EPISODE_ANCHORS]["3"]),
+        save_episode=lambda: calls.append(info[DEX_JOINT_EPISODE_ANCHORS]["3"]),
     )
-    _save_camera_checked_episode(robot, dataset, ik_anchor=anchor)
-    assert calls == [anchor]
-    initial, reference = run_replay._read_ik_episode_anchor(info, 3)
-    assert initial == anchor["initial_q_rad"]
-    assert reference == anchor["reference_q_rad"]
-    with pytest.raises(ValueError, match="No saved IK reference"):
-        run_replay._read_ik_episode_anchor(info, 4)
+    _save_camera_checked_episode(robot, dataset, initial_arm_joints=joints)
+    assert calls == [{"initial_q_rad": joints}]
+    initial = run_replay._read_joint_episode_anchor(info, 3)
+    assert initial == joints
+    with pytest.raises(ValueError, match="No saved joint anchor"):
+        run_replay._read_joint_episode_anchor(info, 4)
 
     wrong = SimpleNamespace(get_arm_joint_positions=lambda: {"left": [1] * 7, "right": [1] * 7})
     with pytest.raises(ValueError, match="joint configuration differs"):
         run_replay._check_dex_replay_start(wrong, None, 0, initial)
 
 
-@pytest.mark.parametrize("version", [6, 7])
-def test_live_replay_reads_joint_anchor_in_the_active_arm_mode(monkeypatch, version):
-    config = create_robot_config(
-        ROBOT_TYPE, debug=False, arm_control_version=version, use_cartesian_servo_thread=version == 7,
-    )
+def test_live_replay_reads_joint_anchor_in_cartesian_mode(monkeypatch):
+    config = create_robot_config(ROBOT_TYPE, debug=False)
     robot = create_robot(ROBOT_TYPE, config)
     robot.is_connected = True
     names = list(robot.observation_features)
@@ -480,7 +462,7 @@ def test_live_replay_reads_joint_anchor_in_the_active_arm_mode(monkeypatch, vers
     ))
     anchor = {"left": [0.1] * 7, "right": [-0.1] * 7}
     feedback = dict(anchor)
-    modes = {side: "cartesian" if version == 7 else "joint" for side in anchor}
+    modes = dict.fromkeys(anchor, "cartesian")
     for side in anchor:
         setattr(robot, f"_{side}_robot", SimpleNamespace(
             connected=lambda: True, operational=lambda: True,

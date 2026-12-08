@@ -11,19 +11,22 @@ import numpy as np
 from scripts.utils.dataset_utils import generate_dataset_name, update_dataset_info
 from scripts.core.foot_pedal import FootPedal
 from scripts.core.rerun_cameras import init_camera_blueprint, log_camera_observations, log_recording_preview
-from scripts.core.robot_selection import add_selection_arguments, load_session_config
+from scripts.core.robot_selection import (
+    ROBOT_DETAIL_CONFIG_FILES, ROBOT_DETAIL_CONFIG_KEYS, add_selection_arguments,
+    load_robot_detail_config, load_session_config, merge_config,
+)
 from robots import (
     SUPPORTED_ROBOTS,
     create_robot_config,
     create_robot,
 )
 from robots.dual_arm_schema import (
-    DEX_IK_EPISODE_ANCHORS,
+    DEX_JOINT_EPISODE_ANCHORS,
     GRIPPER_ACTION_SEMANTICS, GRIPPER_ACTION_SEMANTICS_KEY,
     metric_gripper_keys, cartesian_action_keys, dex_hand_action_keys, command_target_action,
     recording_semantics, validate_recording_semantics, finite_gripper_value,
 )
-from robots.dual_flexiv_wuji.config_flexiv_wuji import apply_recorded_wuji_control
+from robots.dual_flexiv_wuji.config_flexiv_wuji import NATIVE_ARM_CONTROL_VERSION, apply_recorded_wuji_control
 from robots.camera_health import CameraStreamError, check_camera_health
 from teleoperators.quest_manus import QuestManusTeleop
 from teleoperators import (
@@ -60,10 +63,6 @@ from scripts.core.policy_config_utils import (
     load_policy_yaml,
     resolve_policy_config_path,
     self_test_policy_config_loader,
-)
-from scripts.core.robot_selection import (
-    ROBOT_DETAIL_CONFIG_FILES, ROBOT_CONFIG_DIR, LEGACY_ROBOT_CONFIG_DIR,
-    _resolve_das_config_path,
 )
 
 import logging
@@ -166,106 +165,6 @@ def _default_record_cfg_path() -> Path:
     return _default_scripts_dir() / "config" / "record_cfg.yaml"
 
 
-ROBOT_DETAIL_CONFIG_KEYS = ("teleop", "robot", "cameras")
-
-
-def _deep_merge_dicts(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any]:
-    merged = copy.deepcopy(base)
-    for key, value in override.items():
-        if isinstance(value, dict) and isinstance(merged.get(key), dict):
-            merged[key] = _deep_merge_dicts(merged[key], value)
-        else:
-            merged[key] = copy.deepcopy(value)
-    return merged
-
-
-def _load_robot_detail_cfg(
-    robot_type: str,
-    scripts_dir: Path,
-    project_root: Path,
-    explicit_path: str | Path | None = None,
-    *,
-    run_mode: str = RUN_MODE_RECORD,
-) -> Dict[str, Any]:
-    das_config_path = _resolve_das_config_path(
-        robot_type,
-        scripts_dir=scripts_dir,
-        project_root=project_root,
-        explicit_path=explicit_path,
-    )
-    with open(das_config_path, "r") as f:
-        loaded = yaml.safe_load(f)
-    if not isinstance(loaded, dict):
-        raise ValueError(f"Robot config must be a mapping: {das_config_path}")
-    detail_cfg = loaded.get("record", loaded)
-    if not isinstance(detail_cfg, dict):
-        raise ValueError(f"Robot config `record` section must be a mapping: {das_config_path}")
-
-    missing = [key for key in ROBOT_DETAIL_CONFIG_KEYS if key not in detail_cfg]
-    if missing:
-        raise ValueError(
-            f"Robot config is missing required section(s) {missing}: {das_config_path}"
-        )
-    details = {key: copy.deepcopy(detail_cfg[key]) for key in ROBOT_DETAIL_CONFIG_KEYS}
-    uses_flexiv_response = robot_type == "flexiv_dual_arm" or (
-        robot_type == "flexiv_wuji_dual_arm" and details["robot"].get("arm_control_version") == 7
-    )
-    if not uses_flexiv_response or run_mode not in (RUN_MODE_RECORD, RUN_MODE_POLICY):
-        return details
-    if run_mode == RUN_MODE_RECORD and (
-        "controller_response_config" not in detail_cfg and "controller_response" not in detail_cfg
-    ):
-        return details
-
-    response_cfg = detail_cfg
-    response_path = das_config_path
-    config_key = (
-        "controller_response_config" if "controller_response_config" in detail_cfg else "policy_response_config"
-    )
-    if config_key in detail_cfg:
-        config_reference = detail_cfg[config_key]
-        if not isinstance(config_reference, str) or not config_reference.strip():
-            raise ValueError(f"{config_key} must be a file path in {das_config_path}")
-        response_path = das_config_path.resolve().parent / Path(config_reference).expanduser()
-        with response_path.open() as handle:
-            response_cfg = yaml.safe_load(handle)
-        if not isinstance(response_cfg, dict):
-            raise ValueError(f"Flexiv controller response config must be a mapping: {response_path}")
-    elif "controller_response" not in detail_cfg and "policy_response" not in detail_cfg:
-        return details
-
-    selection_key = "controller_response" if "controller_response" in response_cfg else "policy_response"
-    name = response_cfg.get(selection_key)
-    presets = response_cfg.get(f"{selection_key}_profiles")
-    if not isinstance(presets, dict) or not isinstance(name, str) or name not in presets:
-        raise ValueError(
-            f"Invalid Flexiv controller_response {name!r} in {response_path}; "
-            "select a name from controller_response_profiles."
-        )
-    preset = presets[name]
-    fields = {
-        "use_cartesian_servo_thread",
-        "cartesian_servo_hz",
-        "cartesian_servo_alpha",
-        "max_cartesian_delta",
-        "max_rotation_delta",
-        "cartesian_max_linear_vel",
-        "cartesian_max_angular_vel",
-        "cartesian_max_linear_acc",
-        "cartesian_max_angular_acc",
-        "cartesian_acceleration_scale",
-        "cartesian_command_delay_ms",
-        "cartesian_velocity_feedforward_scale",
-        "cartesian_impedance_stiffness_scale",
-        "cartesian_impedance_damping_ratio",
-    }
-    if not isinstance(preset, dict) or set(preset) - fields:
-        raise ValueError(f"Invalid Flexiv controller_response settings for {name!r} in {response_path}")
-    details["robot"].update({key: value for key, value in preset.items() if value is not None})
-    details["controller_response"] = name
-    return details
-
-
 def _hydrate_record_robot_details(
     cfg: Dict[str, Any],
     scripts_dir: Path,
@@ -278,7 +177,7 @@ def _hydrate_record_robot_details(
     if not needs_robot_details and explicit_path is None and robot_type not in ROBOT_DETAIL_CONFIG_FILES:
         return hydrated
 
-    detail_cfg = _load_robot_detail_cfg(
+    detail_cfg = load_robot_detail_config(
         robot_type,
         scripts_dir=scripts_dir,
         project_root=project_root,
@@ -287,7 +186,7 @@ def _hydrate_record_robot_details(
     )
     for key in ROBOT_DETAIL_CONFIG_KEYS:
         if isinstance(hydrated.get(key), dict):
-            hydrated[key] = _deep_merge_dicts(detail_cfg[key], hydrated[key])
+            hydrated[key] = merge_config(detail_cfg[key], hydrated[key])
         else:
             hydrated[key] = detail_cfg[key]
     hydrated["controller_response"] = detail_cfg.get("controller_response")
@@ -656,16 +555,14 @@ def _cleanup_unsaved_dataset(dataset, dataset_path: Path) -> None:
     handle_incomplete_dataset(dataset_path)
 
 
-def _save_camera_checked_episode(robot, dataset, *, ik_anchor=None) -> None:
+def _save_camera_checked_episode(robot, dataset, *, initial_arm_joints=None) -> None:
     check_camera_health(robot)
-    if ik_anchor is None:
+    if initial_arm_joints is None:
         dataset.save_episode()
         return
-    # Put the per-episode seed in existing dataset metadata. It is not a
-    # policy input and does not change the 52-element state/action tensors.
     episode = str(dataset.meta.total_episodes)
-    anchors = dataset.meta.info.setdefault(DEX_IK_EPISODE_ANCHORS, {})
-    anchors[episode] = ik_anchor
+    anchors = dataset.meta.info.setdefault(DEX_JOINT_EPISODE_ANCHORS, {})
+    anchors[episode] = {"initial_q_rad": initial_arm_joints}
     try:
         dataset.save_episode()
     except BaseException:
@@ -2161,13 +2058,15 @@ def run_record(record_cfg: RecordConfig):
         }
         resume_info = load_info(dataset_root) if record_cfg.resume else None
         if is_dex and resume_info is not None:
-            apply_recorded_wuji_control(robot_config_kwargs, resume_info)
+            version = apply_recorded_wuji_control(robot_config_kwargs, resume_info)
+            if version != NATIVE_ARM_CONTROL_VERSION:
+                raise ValueError("Record native Flexiv Cartesian actions in a new dataset. "
+                                 "This dataset was recorded with the earlier arm controller.")
         robot_config = create_robot_config(
             record_cfg.robot_type,
             **robot_config_kwargs,
         )
-        if (record_cfg.robot_type == "flexiv_dual_arm"
-                or (is_dex and robot_config.arm_control_version == 7)):
+        if record_cfg.robot_type == "flexiv_dual_arm" or is_dex:
             _, _, linear_acc, angular_acc = robot_config.rdk_cartesian_limits
             logging.info(
                 "[FLEXIV] controller_response=%s mode=%s alpha=%.3f "
@@ -2367,14 +2266,11 @@ def run_record(record_cfg: RecordConfig):
 
         while episode_idx < record_cfg.num_episodes and not events["stop_recording"]:
             events["reset_episode"] = False
-            ik_anchor = None
-            if record_cfg.robot_type == "flexiv_wuji_dual_arm":
+            initial_arm_joints = None
+            if is_dex:
                 initial_q = robot.rebase_action_origin()
                 if not record_cfg.debug:
-                    ik_anchor = {
-                        "initial_q_rad": initial_q,
-                        "reference_q_rad": robot.get_ik_reference_joints(),
-                    }
+                    initial_arm_joints = initial_q
             if foot_pedal is not None:
                 foot_pedal.require_release()
                 logging.info("[PEDAL] Episode %d ready. Press and hold Space to record.", episode_idx + 1)
@@ -2506,8 +2402,7 @@ def run_record(record_cfg: RecordConfig):
                         episode_idx + 1,
                     )
             elif dataset.episode_buffer is not None and dataset.episode_buffer.get("size", 0) > 0:
-                episode_metadata = {"ik_anchor": ik_anchor} if ik_anchor is not None else {}
-                _save_camera_checked_episode(robot, dataset, **episode_metadata)
+                _save_camera_checked_episode(robot, dataset, initial_arm_joints=initial_arm_joints)
                 saved_episode = True
 
             if saved_episode:

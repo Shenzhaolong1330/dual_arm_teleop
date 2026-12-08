@@ -209,54 +209,19 @@ def recording_semantics(features, robot_config=None, teleop_config=None) -> dict
                 "publish_hz": robot_config.hand_publish_fps,
             }
     if hand_keys and hasattr(robot_config, "arm_control_version"):
-        native_cartesian = robot_config.arm_control_version == 7
+        from robots.dual_flexiv_wuji.config_flexiv_wuji import CARTESIAN_TELEOP_FIELDS
+
         info["dex_arm_control"] = {
             "version": robot_config.arm_control_version,
-            "mode": "offline_simulation" if robot_config.debug else (
-                "rdk_nrt_cartesian" if native_cartesian else "rdk_nrt_joint_impedance"
-            ),
-            "ee_command": "cartesian_target_delta" if robot_config.debug or native_cartesian else "accepted_ik_input_delta",
-            "ik_previous_weight": robot_config.ik_previous_weight,
-            "ik_reference_weight": robot_config.ik_reference_weight,
-            "ik_position_tolerance_m": robot_config.ik_position_tolerance_m,
-            "ik_orientation_tolerance_rad": robot_config.ik_orientation_tolerance_rad,
+            "mode": "offline_simulation" if robot_config.debug else "rdk_nrt_cartesian",
+            "ee_command": "cartesian_target_delta",
             "joint_impedance_stiffness_scale": robot_config.joint_impedance_stiffness_scale,
             "joint_impedance_damping_ratio": robot_config.joint_impedance_damping_ratio,
-            "joint_max_acceleration_rad_s2": robot_config.joint_max_acceleration_rad_s2,
             "command_fps": robot_config.hand_command_fps,
             "left_tool_name": robot_config.left_tool_name,
             "right_tool_name": robot_config.right_tool_name,
+            "cartesian_response": {key: getattr(robot_config, key) for key in CARTESIAN_TELEOP_FIELDS},
         }
-        if 4 <= robot_config.arm_control_version <= 6:
-            info["dex_arm_control"]["ik_home_nullspace_max_step_rad"] = robot_config.ik_home_nullspace_max_step_rad
-        if robot_config.arm_control_version in (5, 6):
-            info["dex_arm_control"].update(
-                max_cartesian_delta_m=robot_config.max_cartesian_delta,
-                max_rotation_delta_rad=robot_config.max_rotation_delta,
-            )
-        if robot_config.arm_control_version == 6:
-            info["dex_arm_control"].update(
-                ik_max_joint_step_rad=robot_config.ik_max_joint_step_rad,
-                joint_max_target_lead_rad=robot_config.joint_max_target_lead_rad,
-                joint_max_velocity_rad_s=robot_config.joint_max_velocity_rad_s,
-            )
-        if native_cartesian:
-            from robots.dual_flexiv_wuji.config_flexiv_wuji import CARTESIAN_TELEOP_FIELDS
-
-            info["dex_arm_control"]["cartesian_response"] = {
-                key: getattr(robot_config, key) for key in CARTESIAN_TELEOP_FIELDS
-            }
-        if robot_config.arm_control_version < 3:
-            window = robot_config.ik_joint_window_rad
-            if window is not None:
-                window = list(window) if isinstance(window, (list, tuple)) else [window] * 7
-            info["dex_arm_control"].update(
-                ik_joint_window_rad=window,
-                ik_max_joint_step_rad=robot_config.ik_max_joint_step_rad,
-                joint_max_velocity_rad_s=robot_config.joint_max_velocity_rad_s,
-                max_cartesian_delta_m=robot_config.max_cartesian_delta,
-                max_rotation_delta_rad=robot_config.max_rotation_delta,
-            )
     frame = getattr(robot_config, "observation_pose_frame", None)
     if frame in ("base", "world"):
         info["observation_pose_frame"] = frame
@@ -277,7 +242,8 @@ def recording_semantics(features, robot_config=None, teleop_config=None) -> dict
     return info
 
 
-DEX_IK_EPISODE_ANCHORS = "dex_ik_episode_anchors"
+# Preserve the on-disk key used by existing recordings.
+DEX_JOINT_EPISODE_ANCHORS = "dex_ik_episode_anchors"
 
 
 def validate_recording_semantics(info, features, expected_semantics=None) -> None:
@@ -294,5 +260,12 @@ def validate_recording_semantics(info, features, expected_semantics=None) -> Non
             if key in info and key not in expected:
                 raise ValueError(f"Cannot resume different/unknown {key}; use a new dataset name/root")
     for key, value in expected.items():
-        if info.get(key) != value:
+        actual = info.get(key)
+        if key == "dex_arm_control" and isinstance(actual, dict) and actual.get("version") == 7:
+            # Early native Cartesian datasets also carried unused settings from the Python solver.
+            actual = {name: setting for name, setting in actual.items() if name not in (
+                "ik_previous_weight", "ik_reference_weight", "ik_position_tolerance_m",
+                "ik_orientation_tolerance_rad", "joint_max_acceleration_rad_s2",
+            )}
+        if actual != value:
             raise ValueError(f"Cannot resume different/unknown {key}; use a new dataset name/root")

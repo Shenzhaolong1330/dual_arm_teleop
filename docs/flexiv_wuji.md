@@ -45,7 +45,7 @@ Wuji SDK 记录固件报告的 `Warning` 级别告警，包括编码器告警 `0
 
 - [flexiv_controller_response.yaml](../scripts/config/robots/flexiv_controller_response.yaml) 同时控制夹爪版和 Wuji 版的新采集。当前 `responsive` 预设使用 200 Hz、`alpha=0.70`，RDK 平移和旋转速度上限为 0.8 m/s 和 1.2 rad/s，实际加速度上限为 3.6 m/s² 和 7.2 rad/s²。两版共用每帧 0.02 m、0.04 rad 的 TCP 增量上限。
 - Quest 使用固定追踪空间中的左右手柄握持点（`lg`、`rg`）。`flexiv_wuji_tracking_v4` 使用 5 Hz 位姿低通与 1:1 增益。中踏板踩下时建立参考，左右手柄对应同侧 TCP。某侧丢跟时保持当前目标。Quest 的 ADB 日志流中断后自动重连，恢复后重新建立参考。
-- 数据集记录控制器版本和响应参数。已有 V1–V6 数据集的回放和续录沿用录制时的关节阻抗与 IK 设置。需要使用 V7 采集时启动一个新数据集。
+- 数据集记录控制器版本和响应参数。V1–V6 数据集回放时将保存的 TCP 增量交给原生笛卡尔控制，实际关节轨迹可能与原录制不同。用新数据集采集原生笛卡尔动作，已有 V7 数据集可继续录制。
 - 回位目标仍在 [flexiv_wuji_config.yaml](../scripts/config/robots/flexiv_wuji_config.yaml) 的 `left_home_joints` 和 `right_home_joints`。采集中的回位暂停笛卡尔线程，等双臂停稳后切换到关节阻抗模式，直接同步回 Home。到位后以实测 TCP 重建参考，恢复笛卡尔控制。独立的 `robot-reset` 结束后退出。
 
 ```bash
@@ -56,11 +56,11 @@ robot-reset --config scripts/config/record_flexiv_wuji.yaml --hands-home --dry-r
 
 程序从双臂实测关节角规划直接回位。行程短的关节使用更低的速度和加速度上限，使两臂按同一进度回到 Home。两臂目标并行下发，分别检查反馈到位。配置上限为 0.30 rad/s 和 2.0 rad/s²，关节速度也受 RDK 反馈上限约束。双手同时回到各自配置的 20 个关节角，各关节回位指令的速度上限为 0.36 rad/s，固件需 3.0.0+。`--go-home` 回双臂和双手，`--arms-home` 回双臂，`--hands-home` 回双手。采集回位发生在当前段保存后，段内数据对齐用实测状态。 [Wuji Hand 2 零位示例](https://github.com/wuji-technology/wuji-sdk/blob/v2026.11.23/examples/python/wuji_hand_2/2_publish.py#L96-L104) · [Position 模式](https://github.com/wuji-technology/wuji-sdk/blob/v2026.11.23/examples/python/wuji_hand_2/8_position_mode.py)
 
-启动、重建参考和回位读取机械臂编码器时，在 RDK 关节限位边缘接受 20 µrad 的测量容差。IK 初值投影到 RDK 命令范围内，关节目标按 RDK 的原始边界校验。[Flexiv RDK 关节限位](https://www.flexiv.com/software/rdk/api/structflexiv_1_1rdk_1_1_robot_info.html)
+启动、重建参考和回位读取机械臂编码器时，在 RDK 关节限位边缘接受 20 µrad 的测量容差。零空间参考投影到 RDK 命令范围内，关节目标按 RDK 的原始边界校验。[Flexiv RDK 关节限位](https://www.flexiv.com/software/rdk/api/structflexiv_1_1rdk_1_1_robot_info.html)
 
 ## 数据格式和动作执行
 
-公共世界坐标原点在两机械臂基座连线中点，+X 向前、+Y 朝左臂、+Z 向上。基座间距 0.32 m，左臂绕 +X 轴转 −45°，右臂转 +45°。两台 RDK 控制器的反馈方向已与工位坐标轴对齐，各自的原点仍在机械基座中心。记录 EE 位姿时加入各自的 Y 偏移，平移为 m，姿态为旋转向量 rad。V1–V6 的本地 IK 用相应安装旋转把机械基座模型映射到控制器坐标。V7 的笛卡尔下发使用 RDK 的控制器坐标。
+公共世界坐标原点在两机械臂基座连线中点，+X 向前、+Y 朝左臂、+Z 向上。基座间距 0.32 m，左臂绕 +X 轴转 −45°，右臂转 +45°。两台 RDK 控制器的反馈方向已与工位坐标轴对齐，各自的原点仍在机械基座中心。记录 EE 位姿时加入各自的 Y 偏移，平移为 m，姿态为旋转向量 rad。笛卡尔指令使用 RDK 控制器坐标。
 
 | 字段 | 维度与顺序 |
 |---|---|
@@ -71,7 +71,7 @@ robot-reset --config scripts/config/record_flexiv_wuji.yaml --hands-home --dry-r
 
 Wuji 的开源 MANUS 示例给出了 Metaglove Pro 的标定、按左右手分流和约 120 Hz 的 ROS 话题检查方法。该仓库已归档。与本机版本一致的 SDK 示例展示了如何取最新手部骨架、用 `RetargetSession` 重定向并发布 Position 指令，示例使用 Wuji Glove 输入，循环上限为 120 Hz，指令低通为 40 Hz。[Wuji 的 MANUS 接入说明](https://github.com/wuji-technology/wuji-hand-teleop/blob/main/src/input_devices/manus_input/README.md) · [Wuji Hand 2 实机遥操示例](https://github.com/wuji-technology/wuji-sdk/blob/v2026.11.23/examples/python/retargeting/1_teleop_real.py)
 
-`run_record` 的 Quest+MANUS 输出、`run_policy` 的 52 维策略输出、`robot-replay` 读取的 52 维动作都调用 `FlexivWujiDualArm.send_action()`。录制保存适配器接受的有效动作，回放无需连接手套。段首根据实测位姿设定积分原点。实机采集在每段元数据里保存两臂段首的实测关节角和会话参考构型。回放据此校验起步构型。V1–V6 还会按记录恢复本地 IK 姿态偏好。回放会核对列序、元数据和实机相对首帧的偏差，开始前将两臂和两手摆到数据集第一帧附近。回放对齐以当前实测状态重新建立动作原点。
+`run_record` 的 Quest+MANUS 输出、`run_policy` 的 52 维策略输出、`robot-replay` 读取的 52 维动作都调用 `FlexivWujiDualArm.send_action()`。录制保存适配器接受的有效动作，回放无需连接手套。段首根据实测位姿设定积分原点。实机采集在每段元数据里保存两臂段首的实测关节角，供回放校验起步构型。回放会核对列序、元数据和实机相对首帧的偏差，开始前将两臂和两手摆到数据集第一帧附近。回放对齐以当前实测状态重新建立动作原点。
 
 ```bash
 robot-replay --config scripts/config/record_flexiv_wuji.yaml --dry-run
